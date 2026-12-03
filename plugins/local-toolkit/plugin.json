@@ -1,0 +1,6 @@
+{
+  "name": "local-toolkit",
+  "displayName": "Local Toolkit",
+  "version": "0.2.0",
+  "description": "Bounded read-only local file preview CLI (ag-peek) and progressive-disclosure skill for code outlines, slices, structured data, and document previews."
+}

@@ -1,0 +1,1585 @@
+#!/usr/bin/env python3
+from __future__ import annotations
+
+import argparse
+import base64
+import json
+import math
+import os
+import re
+import select
+import selectors
+import shutil
+import signal
+import stat
+import subprocess
+import sys
+import time
+from collections.abc import Iterator
+from dataclasses import dataclass
+from heapq import nsmallest
+from itertools import islice
+
+
+MAX_LINES = 160
+MAX_COLUMNS = 240
+MAX_BYTES = 9_000
+MAX_FOOTER_BYTES = MAX_COLUMNS + 1
+TRUNCATION = " ... [truncated]"
+CHUNK_BYTES = 64 * 1024
+LINE_BUFFER_BYTES = 4096
+BACKEND_STDOUT_BYTES = 1024 * 1024
+BACKEND_STDERR_BYTES = 16 * 1024
+MAX_SEARCH_RECORD_BYTES = 64 * 1024
+MIN_SEARCH_SNIPPET_CHARS = 64
+MAX_SEARCH_FILES = 5_000
+MAX_SEARCH_SAMPLE_LINES = 10
+MAX_SEARCH_SAMPLE_BYTES = 2_400
+SEARCH_HEADER = "mode=search backend=rg"
+OUTLINE_JSON_BYTES = 2 * 1024 * 1024
+DATA_JSON_BYTES = 5 * 1024 * 1024
+MAX_JSON_INT_DIGITS = 4300
+MAX_JSON_NODES = 500
+MAX_WALK_ENTRIES = 20_000
+MAX_OUTLINE_FILES = 16
+MAX_SECTION_HEADER_BYTES = 256
+CODE_EXTENSIONS = set(
+    ".py .js .mjs .cjs .ts .tsx .jsx .go .rs .c .h .cc .cpp .hpp .java .rb "
+    ".sh .bash .zsh .swift .kt .cs .php .lua .scala .r .m .mm".split()
+)
+CONTAINER_KINDS = {"package", "namespace", "module"}
+CALLABLE_SCOPES = {"function", "func", "method", "member", "subroutine", "procedure", "lambda"}
+LOW_SIGNAL_KINDS = {
+    "variable", "var", "const", "constant", "field", "property", "enumerator", "import",
+    "externvar", "local", "parameter", "macro", "label",
+}
+DATA_EXTENSIONS = {".parquet", ".csv", ".tsv", ".jsonl", ".ndjson"}
+MAP_IGNORES = (".git", "node_modules", "__pycache__", ".venv", ".DS_Store", "dist", "build", "target")
+GLOB_LITERALS = str.maketrans({"*": "[*]", "?": "[?]", "[": "[[]"})
+EOL = re.compile(rb"\r\n|[\r\n]")
+WHITESPACE = re.compile(r"\s*")
+CONTROL = re.compile(r"[\x00-\x08\x0a-\x1f\x7f-\x9f\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069\ud800-\udfff]")
+SEARCH_PATH_ESCAPES = str.maketrans({
+    "\\": "\\\\",
+    **{chr(code): f"\\x{code:02x}" for code in (*range(0x20), 0x7f)},
+    **{chr(0xdc00 + byte): f"\\x{byte:02x}" for byte in range(0x80, 0x100)},
+})
+HEADING = re.compile(r"^#{1,6}\s+")
+FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
+SHEBANG_LANGUAGES = {
+    b"#!/usr/bin/env python3": "Python", b"#!/usr/bin/env python": "Python",
+    b"#!/usr/bin/env -S python3": "Python", b"#!/bin/sh": "Sh", b"#!/bin/bash": "Sh",
+    b"#!/bin/zsh": "Sh", b"#!/usr/bin/env sh": "Sh", b"#!/usr/bin/env bash": "Sh",
+    b"#!/usr/bin/env zsh": "Sh", b"#!/usr/bin/env node": "JavaScript",
+}
+DIRECT_SHEBANG = re.compile(rb"#!(?:/[!-~]+)?/(python3?|node)")
+
+
+class PeekError(Exception):
+    def __init__(self, message: str, code: int = 2):
+        super().__init__(message)
+        self.code = code
+
+
+class HelpRequested(Exception):
+    pass
+
+
+class ArgumentParser(argparse.ArgumentParser):
+    def error(self, message: str) -> None:
+        raise PeekError(message)
+
+    def print_help(self, file=None) -> None:
+        raise HelpRequested(self.format_help())
+
+
+def clean_line(value: str) -> str:
+    return CONTROL.sub(lambda match: "\\u%04x" % ord(match[0]), value)
+
+
+def shortened(value: str, maximum: int) -> str:
+    return value[:maximum - len(TRUNCATION)] + TRUNCATION
+
+
+def display_line(value: str, *, clipped: bool = False) -> tuple[bytes, bool]:
+    value = clean_line(value)
+    clipped = clipped or len(value) > MAX_COLUMNS
+    if clipped:
+        value = shortened(value, MAX_COLUMNS)
+    return (value + "\n").encode("utf-8"), clipped
+
+
+def shortened_utf8(value: str, maximum: int) -> str:
+    encoded = value.encode("utf-8")
+    if len(encoded) <= maximum:
+        return value
+    room = maximum - len(TRUNCATION) - 1
+    head = encoded[:room // 2].decode("utf-8", errors="ignore")
+    tail = encoded[-(room - room // 2):].decode("utf-8", errors="ignore")
+    return f"{head}{TRUNCATION} {tail}"
+
+
+def outline_time_left(deadline: float | None) -> float | None:
+    if deadline is None:
+        return None
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise PeekError("outline batch deadline exceeded", 124)
+    return remaining
+
+
+class Display:
+    def __init__(self, max_lines=MAX_LINES, max_bytes=MAX_BYTES, *, deadline=None):
+        self.max_lines = max_lines
+        self.max_bytes = max_bytes
+        self.deadline = deadline
+        self.lines: list[bytes] = []
+        self.bytes = 0
+        self.metadata: dict[str, str] = {}
+        self.reason = None
+        self.full = False
+
+    @property
+    def remaining_lines(self) -> int:
+        return self.max_lines - 1 - len(self.lines)
+
+    @property
+    def remaining_bytes(self) -> int:
+        return self.max_bytes - MAX_FOOTER_BYTES - self.bytes
+
+    def truncate(self, reason: str) -> None:
+        if self.reason is None:
+            self.reason = reason
+
+    def add(self, value: str, *, clipped: bool = False) -> bool:
+        encoded, clipped = display_line(value, clipped=clipped)
+        return self.add_encoded(encoded, clipped=clipped)
+
+    def add_encoded(self, encoded: bytes, *, clipped: bool = False) -> bool:
+        if clipped:
+            self.truncate("line_limit")
+        if self.remaining_lines <= 0 or len(encoded) > self.remaining_bytes:
+            self.full = True
+            self.truncate("display_limit")
+            return False
+        self.lines.append(encoded)
+        self.bytes += len(encoded)
+        return True
+
+    def footer(self, code: int, label: str = "ag-peek") -> bytes:
+        status = {1: "error", 2: "error", 124: "timeout"}.get(code, "truncated" if self.reason else "ok")
+        fields = [f"status={status}"]
+        if self.reason:
+            fields.append(f"reason={self.reason}")
+        footer = f"[{label} " + " ".join(fields)
+        for key, value in self.metadata.items():
+            field = f" {key}={value}"
+            if len(footer) + len(field) + 2 >= MAX_FOOTER_BYTES:
+                break
+            footer += field
+        return (footer + "]\n").encode("ascii")
+
+    def finish(self, code: int) -> bytes:
+        return b"".join(self.lines) + self.footer(code)
+
+    def diagnostic(self, message: str) -> None:
+        message = clean_line(message)
+        line = f"error: {message}"
+        capacity = self.max_bytes - MAX_FOOTER_BYTES - 1
+        if len(TRUNCATION) + 3 <= capacity < MAX_COLUMNS * 4 and len(line.encode("utf-8")) > capacity:
+            # A batch header already shows the path, so keep its error detail when it fits.
+            _, separator, detail = message.rpartition(": ")
+            short_line = f"error: {detail}{TRUNCATION}"
+            if separator and len(short_line.encode("utf-8")) <= capacity:
+                line = short_line
+            else:
+                line = shortened_utf8(line, capacity)
+            self.truncate("display_limit")
+        while not self.add(line) and self.lines:
+            self.bytes -= len(self.lines.pop())
+
+    def check_deadline(self) -> None:
+        outline_time_left(self.deadline)
+
+
+@dataclass
+class Captured:
+    stdout: bytes
+    stderr: bytes
+    returncode: int
+    stopped: str | None
+
+
+def stop_child(process: subprocess.Popen) -> None:
+    try:
+        if os.name == "posix":
+            os.killpg(process.pid, signal.SIGTERM)
+            deadline = time.monotonic() + 0.2
+            while True:
+                process.poll()
+                os.killpg(process.pid, 0)
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    os.killpg(process.pid, signal.SIGKILL)
+                    break
+                time.sleep(min(remaining, 0.01))
+        elif process.poll() is None:
+            process.terminate()
+            try:
+                process.wait(timeout=0.2)
+            except subprocess.TimeoutExpired:
+                process.kill()
+    except (ProcessLookupError, PermissionError):
+        pass
+    finally:
+        process.wait()
+
+
+def capture(argv: list[str], timeout: float) -> Captured:
+    deadline = time.monotonic() + timeout
+    stdout, stderr = bytearray(), bytearray()
+    stopped = None
+    try:
+        process = subprocess.Popen(
+            argv, shell=False, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            start_new_session=os.name == "posix",
+        )
+    except OSError as error:
+        raise PeekError(f"cannot start {os.path.basename(argv[0])}: {error.strerror}", 1) from error
+
+    with process, selectors.DefaultSelector() as ready:
+        try:
+            ready.register(process.stdout, selectors.EVENT_READ, (stdout, BACKEND_STDOUT_BYTES))
+            ready.register(process.stderr, selectors.EVENT_READ, (stderr, BACKEND_STDERR_BYTES))
+            while ready.get_map() and stopped is None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    stopped = "timeout"
+                    break
+                for key, _ in ready.select(min(remaining, 60.0)):
+                    buffer, maximum = key.data
+                    capacity = maximum - len(buffer)
+                    chunk = os.read(key.fd, min(CHUNK_BYTES, capacity + 1))
+                    if not chunk:
+                        ready.unregister(key.fileobj)
+                        continue
+                    buffer.extend(chunk[:capacity])
+                    if len(chunk) > capacity:
+                        stopped = "backend_byte_limit"
+                        break
+            if stopped is None:
+                try:
+                    process.wait(timeout=max(0.0, deadline - time.monotonic()))
+                except subprocess.TimeoutExpired:
+                    stopped = "timeout"
+        finally:
+            if stopped is not None or process.returncode is None:
+                stop_child(process)
+    return Captured(bytes(stdout), bytes(stderr), process.returncode, stopped)
+
+
+def backend_timeout(timeout: float, deadline: float | None) -> float:
+    remaining = outline_time_left(deadline)
+    return timeout if remaining is None else min(timeout, remaining)
+
+
+def backend(argv: list[str], timeout: float, display: Display) -> Captured:
+    result = capture(argv, backend_timeout(timeout, display.deadline))
+    name = os.path.basename(argv[0])
+    if result.stopped == "timeout":
+        display.check_deadline()
+        raise PeekError(f"{name} exceeded the {timeout:g}s timeout", 124)
+    if result.stopped:
+        display.truncate(result.stopped)
+    elif result.returncode:
+        lines = decode(result.stderr).splitlines()
+        excerpt = next((line.strip() for line in lines if line.strip() and not line.startswith("ctags: Notice:")), "")
+        message = f"{name} exited with code {result.returncode}"
+        if excerpt:
+            message += f" ({excerpt[:MAX_COLUMNS]})"
+        raise PeekError(message, 1)
+    return result
+
+
+def resolve_tool(name: str) -> str | None:
+    preferred = "/usr/bin/textutil" if name == "textutil" else f"/opt/homebrew/bin/{name}"
+    if os.path.isfile(preferred) and os.access(preferred, os.X_OK):
+        return preferred
+    available = shutil.which(name)
+    return os.path.abspath(available) if available else None
+
+
+def require_tool(name: str) -> str:
+    tool = resolve_tool(name)
+    if tool is None:
+        raise PeekError(f"required backend {name} was not found", 1)
+    return tool
+
+
+ctags_versions: dict[str, Captured | PeekError] = {}
+
+
+def universal_ctags(timeout: float, deadline: float | None = None) -> str:
+    candidates = ("/opt/homebrew/bin/ctags", "/usr/local/bin/ctags", shutil.which("ctags"))
+    for candidate in dict.fromkeys(candidates):
+        if not candidate:
+            continue
+        path = os.path.realpath(candidate)
+        if path == "/usr/bin/ctags" or not os.path.isfile(path) or not os.access(path, os.X_OK):
+            continue
+        if path not in ctags_versions:
+            remaining = backend_timeout(timeout, deadline)
+            try:
+                ctags_versions[path] = capture([path, "--options=NONE", "--version"], remaining)
+            except PeekError as error:
+                ctags_versions[path] = error
+        result = ctags_versions[path]
+        if isinstance(result, PeekError):
+            raise PeekError(str(result), result.code) from result
+        if result.stopped == "timeout":
+            outline_time_left(deadline)
+            raise PeekError(f"ctags --version exceeded the {timeout:g}s timeout", 124)
+        if result.stopped is None and result.returncode == 0 and b"Universal Ctags" in result.stdout:
+            return path
+    raise PeekError("Universal Ctags was not found (requires a ctags binary reporting Universal Ctags)", 1)
+
+
+def input_path(value: str, *, directory: bool = False) -> tuple[str, int]:
+    path = os.path.realpath(value)
+    expected_type = stat.S_ISDIR if directory else stat.S_ISREG
+    try:
+        info = os.stat(path)
+    except OSError as error:
+        raise PeekError(f"{value}: {error.strerror}") from error
+    if not expected_type(info.st_mode):
+        expected = "a directory" if directory else "a regular file"
+        raise PeekError(f"{value}: expected {expected}")
+    return path, info.st_size
+
+
+def open_regular(path: str, *, buffering: int = -1):
+    # Nonblocking open also protects against a regular file being replaced after stat.
+    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise PeekError(f"{path}: expected a regular file")
+        return os.fdopen(fd, "rb", buffering=buffering)
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def check_text(stream, path: str) -> None:
+    if b"\0" in stream.read(8192):
+        raise PeekError(f"{path}: binary file (NUL in the first 8192 bytes)")
+    stream.seek(0)
+
+
+def decode(value: bytes) -> str:
+    return value.decode("utf-8", errors="replace")
+
+
+class PhysicalLines:
+    def __init__(self, stream):
+        self.stream = stream
+        self.total = None
+
+    def read(
+        self, first: int, *, stop_at: int | None = None, deadline: float | None = None,
+    ) -> Iterator[tuple[int, str, bool]]:
+        number = 0
+        prefix = bytearray()
+        pending = 0
+        skip_lf = False
+        initial_chunk = True
+        while True:
+            outline_time_left(deadline)
+            chunk = self.stream.read(CHUNK_BYTES)
+            eof = len(chunk) < CHUNK_BYTES
+            if skip_lf and chunk.startswith(b"\n"):
+                chunk = chunk[1:]
+            if eof and initial_chunk:
+                self.total = sum(1 for _ in EOL.finditer(chunk)) + int(bool(chunk) and chunk[-1] not in (10, 13))
+            initial_chunk = False
+            pos = 0
+            for boundary in EOL.finditer(chunk):
+                if number + 1 >= first:
+                    available = LINE_BUFFER_BYTES - len(prefix)
+                    prefix.extend(chunk[pos:min(boundary.start(), pos + available)])
+                pending += boundary.start() - pos
+                number += 1
+                pos = boundary.end()
+                if eof and pos == len(chunk):
+                    self.total = number
+                if number >= first:
+                    yield number, decode(prefix), pending > len(prefix)
+                prefix.clear()
+                pending = 0
+            if number + 1 >= first:
+                prefix.extend(chunk[pos:pos + LINE_BUFFER_BYTES - len(prefix)])
+            pending += len(chunk) - pos
+            if eof:
+                self.total = number + int(bool(pending))
+                if pending and number + 1 >= first:
+                    yield number + 1, decode(prefix), pending > len(prefix)
+                break
+            if number + 1 == stop_at:
+                value = decode(prefix)
+                if pending > len(prefix) or len(value) > MAX_COLUMNS:
+                    yield number + 1, value, True
+                    return
+            skip_lf = chunk.endswith(b"\r")
+
+
+def line_range(value: str | None) -> tuple[int, int]:
+    if value is None:
+        return 1, MAX_LINES
+    match = re.fullmatch(r"([0-9]*):([0-9]*)", value)
+    if not match or not any(match.groups()):
+        raise PeekError("line range must be start:end, :end, or start:")
+    try:
+        start = int(match[1] or "1")
+        end = int(match[2]) if match[2] else start + MAX_LINES - 1
+    except ValueError as error:
+        raise PeekError("line numbers are too large") from error
+    if not 1 <= start <= end:
+        raise PeekError("line range must satisfy 1 <= start <= end")
+    return start, end
+
+
+def write_slice(path: str, start: int, end: int, display: Display) -> int | None:
+    with open_regular(path) as stream:
+        check_text(stream, path)
+        lines = PhysicalLines(stream)
+        for number, value, clipped in lines.read(start, stop_at=end, deadline=display.deadline):
+            if not display.add(f"{number}: {value}", clipped=clipped) or number == end:
+                break
+            if len(display.lines) == display.max_lines - 1 and (lines.total is None or number < lines.total):
+                display.truncate("display_limit")
+                display.full = True
+                break
+        return lines.total
+
+
+def slice_command(args, display: Display) -> None:
+    if args.lines is not None and args.range is not None:
+        raise PeekError("specify the line range once, either positionally or with --lines")
+    start, end = line_range(args.lines if args.lines is not None else args.range)
+    path, size = input_path(args.path)
+    total = write_slice(path, start, end, display)
+    if total is None:
+        display.metadata.update(total="unknown", size_bytes=str(size))
+    else:
+        display.metadata["total_lines"] = str(total)
+
+
+@dataclass
+class Tag:
+    name: str
+    line: int
+    end: int | None
+    kind: str
+    scope: str
+    signature: str
+    language: str = ""
+    scope_kind: str = ""
+    access: str = ""
+
+    @property
+    def qualified(self) -> str:
+        return f"{self.scope}.{self.name}" if self.scope else self.name
+
+    def format(self, *, candidate: bool = False) -> str:
+        span = f"{self.line}-{self.end}" if self.end is not None else str(self.line)
+        label = f"{self.scope or '-'} | {self.name}" if candidate else self.qualified
+        return f"{span} | {self.kind} | {label}" + (f" {self.signature}" if self.signature else "")
+
+
+def json_lines(result: Captured, source: str) -> Iterator:
+    lines = result.stdout.split(b"\n")
+    if result.stopped and lines[-1]:
+        lines.pop()
+    for line in lines:
+        if line.strip():
+            try:
+                yield json.loads(line)
+            except (ValueError, RecursionError) as error:
+                raise PeekError(f"{source} returned invalid JSON: {error}", 1) from error
+
+
+def shebang_language(path: str) -> tuple[bool, str | None]:
+    if os.path.splitext(path)[1]:
+        return False, None
+    with open_regular(path, buffering=0) as stream:
+        prefix = stream.read(256)
+    if not prefix.startswith(b"#!"):
+        return False, None
+    boundary = EOL.search(prefix)
+    if b"\0" in prefix or (boundary is None and len(prefix) == 256):
+        return True, None
+    line = prefix[:boundary.start()] if boundary else prefix
+    if line in SHEBANG_LANGUAGES:
+        return True, SHEBANG_LANGUAGES[line]
+    direct = DIRECT_SHEBANG.fullmatch(line)
+    if direct:
+        return True, "JavaScript" if direct[1] == b"node" else "Python"
+    return True, None
+
+
+def code_tags(path: str, timeout: float, display: Display, *, language: str | None = None) -> tuple[list[Tag], bool]:
+    with open_regular(path) as stream:
+        check_text(stream, path)
+    # Universal Ctags 6.2.1 rejects a standalone --. An absolute path cannot be an option.
+    options = [f"--language-force={language}"] if language else []
+    result = backend(
+        [universal_ctags(timeout, display.deadline), "--options=NONE", "-f", "-", "--output-format=json",
+         "--fields=+nKSneal", "--sort=no", *options, path],
+        timeout, display,
+    )
+    tags = []
+    for record in json_lines(result, "ctags"):
+        if not isinstance(record, dict) or record.get("_type") != "tag":
+            continue
+        name, line, end = (record.get(key) for key in ("name", "line", "end"))
+        if not isinstance(name, str) or type(line) is not int or line < 1:
+            continue
+        tags.append(Tag(
+            name, line, end if type(end) is int and end >= line else None,
+            str(record.get("kind") or "unknown"), str(record.get("scope") or ""), str(record.get("signature") or ""),
+            language=str(record.get("language") or ""), scope_kind=str(record.get("scopeKind") or ""),
+            access=str(record.get("access") or ""),
+        ))
+    return tags, bool(result.stopped)
+
+
+def is_private(tag: Tag) -> bool:
+    if tag.access in {"private", "protected", "file"}:
+        return True
+    if tag.access == "public":
+        return False
+    if tag.language == "Go":
+        return (bool(tag.name) and tag.name not in {"main", "init"}
+                and (tag.name[0].islower() or tag.name.startswith("_")))
+    return tag.name.startswith("_") and not (tag.name.startswith("__") and tag.name.endswith("__"))
+
+
+def is_callable(tag: Tag) -> bool:
+    if tag.language == "Python":
+        return tag.kind in {"function", "member"}
+    if tag.language in {"Go", "C", "C++"}:
+        return tag.kind in {"function", "func", "method", "methodSpec", "prototype"}
+    return tag.kind in {
+        "function", "func", "method", "methodSpec", "subroutine", "procedure",
+        "constructor", "destructor", "handler", "def",
+    }
+
+
+def is_type_decl(tag: Tag) -> bool:
+    return tag.kind in {
+        "class", "struct", "interface", "trait", "enum", "union", "protocol",
+        "type", "typedef", "alias", "implementation",
+    }
+
+
+def outline_priority(tag: Tag) -> int:
+    if tag.scope_kind in CALLABLE_SCOPES or tag.kind in LOW_SIGNAL_KINDS:
+        return 5
+    if tag.kind == "member" and tag.language != "Python":
+        return 5
+
+    callable_tag = is_callable(tag)
+    if callable_tag and (tag.name == "main" or (tag.language == "Go" and tag.name == "init")):
+        return 0
+    if tag.kind in CONTAINER_KINDS:
+        return 2
+
+    top_level = not tag.scope or tag.scope_kind in CONTAINER_KINDS or not tag.scope_kind
+    type_decl = is_type_decl(tag)
+    if is_private(tag):
+        return 3 if type_decl or (top_level and callable_tag) else 4
+    if top_level:
+        if type_decl:
+            return 0
+        if callable_tag:
+            return 1
+    return 2
+
+
+def code_outline(path: str, timeout: float, display: Display, *, language: str | None, all_tags: bool) -> None:
+    display.add("mode=universal-ctags")
+    tags, backend_stopped = code_tags(path, timeout, display, language=language)
+    rows = [tag.format() for tag in tags]
+    row_indices: range | list[int] = range(len(tags))
+    if not all_tags:
+        costs = [len(display_line(row)[0]) for row in rows]
+        lines, budget = display.remaining_lines, display.remaining_bytes
+        if len(rows) > lines or sum(costs) > budget:
+            selected = []
+            higher_byte_rejected = False
+            # Sorting is stable, so equal priorities are selected in encounter order.
+            for index in sorted(range(len(tags)), key=lambda index: outline_priority(tags[index])):
+                prio = outline_priority(tags[index])
+                if prio == 5 and higher_byte_rejected:
+                    break
+                if len(selected) >= lines:
+                    break
+                if costs[index] <= budget:
+                    selected.append(index)
+                    budget -= costs[index]
+                elif prio < 5:
+                    higher_byte_rejected = True
+            row_indices = sorted(selected)
+
+    emitted_indices = set()
+    for index in row_indices:
+        if not display.add(rows[index]):
+            break
+        emitted_indices.add(index)
+
+    shown_tags = len(emitted_indices)
+    if not backend_stopped and shown_tags == len(tags):
+        return
+    missed_high = any(outline_priority(tags[index]) <= 2
+                      for index in range(len(tags)) if index not in emitted_indices)
+    if backend_stopped:
+        display.reason = "backend_output_limit"
+        display.metadata.update(shown_tags=str(shown_tags), total_tags="unknown",
+                                omitted_high_priority="yes" if missed_high else "unknown")
+    else:
+        display.reason = "display_limit"
+        display.metadata.update(shown_tags=str(shown_tags), omitted_tags=str(len(tags) - shown_tags),
+                                omitted_high_priority="yes" if missed_high else "no")
+
+
+def symbol_command(args, display: Display) -> None:
+    path, size = input_path(args.path)
+    has_shebang, language = shebang_language(path)
+    if has_shebang and not language:
+        display.add("note=unrecognized shebang; symbol lookup unavailable, showing plain preview")
+        plain_outline(path, size, display)
+        return
+    tags, _ = code_tags(path, args.timeout, display, language=language)
+    candidates = [tag for tag in tags if tag.name == args.name]
+    if not candidates:
+        needle = args.name.casefold()
+        candidates = [
+            tag for tag in tags if needle in (tag.name.casefold(), tag.qualified.casefold())
+            or tag.qualified.casefold().endswith("." + needle.lstrip("."))
+        ]
+    display.add(f"mode=ctags-symbol matches={len(candidates)}")
+    if candidates:
+        # Bound the candidate list and its notice together so definitions get at least half the space.
+        line_budget = min(20, display.remaining_lines // 2 - 1)
+        omission = "... ({} more matching candidates omitted)"
+        byte_budget = display.remaining_bytes // 2 - len(omission.format(len(candidates))) - 1
+        shown_candidates = 0
+        for tag in candidates[:max(0, line_budget)]:
+            row = tag.format(candidate=True)
+            cost = len(display_line(row)[0])
+            if cost > byte_budget or not display.add(row):
+                break
+            byte_budget -= cost
+            shown_candidates += 1
+        if shown_candidates < len(candidates):
+            display.add(omission.format(len(candidates) - shown_candidates))
+            display.truncate("display_limit")
+    for tag in candidates[:3]:
+        if tag.end is None:
+            start, end = max(1, tag.line - 2), tag.line + 30
+            label = "context_fallback (parser did not supply end line)"
+        else:
+            start, end = tag.line, tag.end
+            label = "definition"
+        if not display.add(f"{label} {tag.qualified} lines={start}:{end}"):
+            return
+        write_slice(path, start, end, display)
+        if display.full:
+            return
+
+
+def markdown_outline(path: str, display: Display) -> None:
+    with open_regular(path) as stream:
+        check_text(stream, path)
+        display.add("mode=markdown-atx-heuristic")
+        opening = ""
+        for number, line, clipped in PhysicalLines(stream).read(1, deadline=display.deadline):
+            fence = FENCE.match(line)
+            if fence:
+                marker, tail = fence.groups()
+                if opening:
+                    if marker[0] == opening[0] and len(marker) >= len(opening) and not tail.strip() and not clipped:
+                        opening = ""
+                elif marker[0] == "~" or "`" not in tail:
+                    opening = marker
+                continue
+            if not opening and HEADING.match(line) and not display.add(f"{number}: {line}", clipped=clipped):
+                break
+
+
+def json_type(value) -> str:
+    return {
+        dict: "object", list: "array", str: "string", bool: "boolean", type(None): "null",
+    }.get(type(value), "number")
+
+
+def value_shape(value) -> str:
+    shape = f"type={json_type(value)}"
+    if isinstance(value, (dict, list, str)):
+        shape += f" len={len(value)}"
+    return shape
+
+
+def literal(value) -> str:
+    return clean_line(json.dumps(value, ensure_ascii=False, separators=(",", ":"), allow_nan=False))
+
+
+def bounded_scalar_value(value) -> str | None:
+    if value is not None and not isinstance(value, (bool, int, float, str)):
+        return None
+    if isinstance(value, str) and len(value) > 62:
+        return None
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    if isinstance(value, int) and not isinstance(value, bool) and value.bit_length() > 220:
+        return None
+    encoded_ascii = json.dumps(value, ensure_ascii=True, allow_nan=False)
+    return encoded_ascii if len(encoded_ascii) <= 64 else None
+
+
+def add_json_shape(display: Display, base: str, item, *, values: bool) -> bool:
+    if values and (lit := bounded_scalar_value(item)) is not None:
+        with_val = f"{base} value={lit}"
+        encoded, clipped = display_line(with_val)
+        if not clipped and len(encoded) <= display.remaining_bytes:
+            return display.add(with_val)
+    return display.add(base)
+
+
+def parse_bounded_int(digits: str) -> int:
+    if len(digits) - (1 if digits.startswith("-") else 0) > MAX_JSON_INT_DIGITS:
+        raise PeekError(f"JSON integer exceeds {MAX_JSON_INT_DIGITS} digits", 1)
+    return int(digits)
+
+
+def rg_json_bytes(value: dict) -> bytes:
+    if "text" in value:
+        return value["text"].encode("utf-8")
+    return base64.b64decode(value["bytes"], validate=True)
+
+
+def render_search_path(path: bytes | str) -> str:
+    if isinstance(path, bytes):
+        path = path.decode("utf-8", errors="surrogateescape")
+    return clean_line(path.translate(SEARCH_PATH_ESCAPES))
+
+
+def search_row(path: bytes, data: dict) -> tuple[bytes, bool]:
+    separator = f" | {data['line_number']} | "
+    rendered_path = render_search_path(path)
+    raw = rg_json_bytes(data["lines"]).rstrip(b"\r\n")
+    line = clean_line(decode(raw))
+    available = MAX_COLUMNS - len(separator)
+    if available < len(TRUNCATION):
+        return display_line(rendered_path + separator + line)
+    reserved = min(len(line), MIN_SEARCH_SNIPPET_CHARS, available - len(TRUNCATION))
+    path_budget = available - reserved
+    path_clipped = len(rendered_path) > path_budget
+    if path_clipped:
+        rendered_path = shortened(rendered_path, path_budget)
+    prefix = rendered_path + separator
+    available -= len(rendered_path)
+    if len(line) <= available:
+        return (prefix + line + "\n").encode("utf-8"), path_clipped
+
+    leading = "... "
+    width = available - len(leading) - len(TRUNCATION)
+    if width <= 0 or not data["submatches"]:
+        return display_line(prefix + line)
+
+    first = data["submatches"][0]
+    end = min(len(line), len(clean_line(decode(raw[:first["end"]]))))
+    if end <= available - len(TRUNCATION):
+        return display_line(prefix + line)
+
+    start = min(end, len(clean_line(decode(raw[:first["start"]]))))
+    left = max(0, start - max(0, width - (end - start)) // 2)
+    if left == 0:
+        snippet = line[:available - len(TRUNCATION)] + TRUNCATION
+    elif left + available - len(leading) >= len(line):
+        snippet = leading + line[-(available - len(leading)):]
+    else:
+        snippet = leading + line[left:left + width] + TRUNCATION
+    return (prefix + snippet + "\n").encode("utf-8"), True
+
+
+class SearchMatches:
+    def __init__(self, display: Display):
+        self.total = 0
+        self.file_counts: dict[str, int] = {}
+        self.counts_complete = True
+        self.rows: list[tuple[bytes, bool]] = []
+        self.rows_fit = True
+        self.row_limit = display.remaining_lines - 1
+        self.bytes_left = display.remaining_bytes - len(SEARCH_HEADER) - 1
+
+    def add_record(self, record: bytearray) -> None:
+        try:
+            event = json.loads(record, parse_int=parse_bounded_int)
+            if event["type"] != "match":
+                return
+            data = event["data"]
+            line_number = data["line_number"]
+            if not isinstance(line_number, int) or isinstance(line_number, bool) or line_number <= 0:
+                raise ValueError("invalid line number")
+            path = rg_json_bytes(data["path"])
+            key = path.decode("utf-8", errors="surrogateescape")
+            self.total += 1
+            if key in self.file_counts or len(self.file_counts) < MAX_SEARCH_FILES:
+                self.file_counts[key] = self.file_counts.get(key, 0) + 1
+            else:
+                self.counts_complete = False
+            if self.rows_fit and len(self.rows) < self.row_limit:
+                row = search_row(path, data)
+                if len(row[0]) <= self.bytes_left:
+                    self.rows.append(row)
+                    self.bytes_left -= len(row[0])
+                    return
+            self.rows_fit = False
+        except (ValueError, KeyError, TypeError, AttributeError, RecursionError) as error:
+            raise PeekError("rg returned an invalid JSON record", 1) from error
+
+
+def stream_search(argv: list[str], timeout: float, matches: SearchMatches) -> tuple[int, bytes, bool]:
+    deadline = time.monotonic() + timeout
+    stdout_bytes = 0
+    record, stderr = bytearray(), bytearray()
+    backend_stopped = False
+    env = os.environ.copy()
+    env.pop("RIPGREP_CONFIG_PATH", None)
+    try:
+        process = subprocess.Popen(
+            argv, shell=False, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            start_new_session=True, env=env,
+        )
+    except OSError as error:
+        raise PeekError(f"cannot start rg: {error.strerror}", 1) from error
+
+    with process:
+        pipes = [process.stdout, process.stderr]
+        try:
+            while pipes and not backend_stopped:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise subprocess.TimeoutExpired(argv, timeout)
+                for pipe in select.select(pipes, [], [], min(remaining, 60.0))[0]:
+                    is_stdout = pipe is process.stdout
+                    capacity = BACKEND_STDOUT_BYTES - stdout_bytes if is_stdout else CHUNK_BYTES
+                    chunk = os.read(pipe.fileno(), min(CHUNK_BYTES, capacity + 1))
+                    if not chunk:
+                        pipes.remove(pipe)
+                        continue
+                    if not is_stdout:
+                        stderr.extend(chunk[:BACKEND_STDERR_BYTES - len(stderr)])
+                        continue
+
+                    end = min(capacity, len(chunk))
+                    stdout_bytes += end
+                    start = 0
+                    while start < end:
+                        newline = chunk.find(b"\n", start, end)
+                        record_end = end if newline == -1 else newline
+                        if len(record) + record_end - start > MAX_SEARCH_RECORD_BYTES:
+                            backend_stopped = True
+                            break
+                        record.extend(chunk[start:record_end])
+                        if newline == -1:
+                            break
+                        matches.add_record(record)
+                        record.clear()
+                        start = newline + 1
+                    if backend_stopped or len(chunk) > capacity:
+                        backend_stopped = True
+                        break
+            if not backend_stopped:
+                process.wait(timeout=max(0.0, deadline - time.monotonic()))
+                if record:
+                    matches.add_record(record)
+        except subprocess.TimeoutExpired as error:
+            raise PeekError("command timed out: rg", 124) from error
+        finally:
+            if backend_stopped or process.returncode is None:
+                stop_child(process)
+    return process.returncode, bytes(stderr), backend_stopped
+
+
+def search_summary(display: Display, matches: SearchMatches, *, limited: bool, partial_errors: bool) -> None:
+    display.add(f"{SEARCH_HEADER} view=summary")
+    sample_bytes = 0
+    for row, clipped in matches.rows[:MAX_SEARCH_SAMPLE_LINES]:
+        if sample_bytes + len(row) > MAX_SEARCH_SAMPLE_BYTES or not display.add_encoded(row, clipped=clipped):
+            break
+        sample_bytes += len(row)
+
+    shown_files = 0
+    if display.add("--- per-file match counts ---"):
+        for path, count in sorted(matches.file_counts.items()):
+            if not display.add(f"{count} | {render_search_path(path)}"):
+                break
+            shown_files += 1
+
+    display.reason = "backend_output_limit" if limited else "display_limit"
+    if limited or partial_errors:
+        display.metadata.update(matches="unknown", files="unknown", shown_files=str(shown_files), counts="partial")
+    else:
+        files = len(matches.file_counts)
+        display.metadata.update(matches=str(matches.total), files=str(files), shown_files=str(shown_files),
+                                omitted_files=str(files - shown_files), counts="complete")
+
+
+def search_command(args, display: Display) -> int:
+    if not args.pattern:
+        raise PeekError("search pattern must not be empty")
+    roots = args.paths
+    if "" in roots:
+        raise PeekError("search path must not be empty")
+
+    # Keep the invalid-input status when every root is missing; let rg report mixed failures.
+    for root in roots:
+        try:
+            os.lstat(root)
+        except FileNotFoundError as error:
+            missing = error
+            continue
+        except OSError:
+            pass
+        break
+    else:
+        raise PeekError(f"{render_search_path(roots[0])}: {missing.strerror}") from missing
+
+    argv = [require_tool("rg"), "--json", "--color", "never", "--with-filename", "--line-number"]
+    for option, value in args.filters:
+        argv.extend((option, value))
+    for flag, enabled in (("-F", args.fixed), ("-i", args.ignore_case), ("--hidden", args.hidden)):
+        if enabled:
+            argv.append(flag)
+    # rg treats a bare "-" as stdin even after "--".
+    argv.extend(("--", args.pattern, *("./-" if root == "-" else root for root in roots)))
+
+    matches = SearchMatches(display)
+    returncode, stderr, backend_stopped = stream_search(argv, args.timeout, matches)
+    detail = next((line.strip() for line in decode(stderr).splitlines() if line.strip()), "")
+    partial_errors = returncode == 2 and matches.total > 0
+    if returncode > 2 or (returncode == 2 and not partial_errors) or (returncode < 0 and not backend_stopped):
+        raise PeekError(detail or "rg failed", 1)
+
+    limited = backend_stopped or not matches.counts_complete
+    if limited or not matches.rows_fit:
+        search_summary(display, matches, limited=limited, partial_errors=partial_errors)
+    else:
+        display.add(SEARCH_HEADER)
+        for row, clipped in matches.rows:
+            display.add_encoded(row, clipped=clipped)
+        if matches.total == 0:
+            display.add("(no matches)")
+        display.metadata.update(matches=str(matches.total), files=str(len(matches.file_counts)))
+
+    if partial_errors:
+        display.metadata["partial_errors"] = "true"
+        if detail and display.remaining_lines > 0:
+            warning, clipped = display_line(f"warning: {detail}")
+            if len(warning) <= display.remaining_bytes:
+                display.add_encoded(warning, clipped=clipped)
+        return 1
+    return 0
+
+
+def read_json(path: str, size: int, maximum: int):
+    if size > maximum:
+        raise PeekError(f"JSON exceeds the {maximum // (1024 * 1024)} MiB parser limit; use bounded jq --stream", 1)
+    with open_regular(path) as stream:
+        raw = stream.read(maximum + 1)
+    if len(raw) > maximum:
+        raise PeekError("JSON grew beyond the parser limit; use bounded jq --stream", 1)
+    try:
+        return json.loads(raw, parse_int=parse_bounded_int)
+    except (ValueError, RecursionError) as error:
+        raise PeekError(f"invalid JSON: {error}", 1) from error
+
+
+def is_json_schema(value) -> bool:
+    return isinstance(value, dict) and isinstance(value.get("properties"), dict) and any(
+        key in value for key in ("$schema", "required", "type")
+    )
+
+
+def json_path(segments) -> str:
+    return "".join("[0]" if segment == 0 else ("." if index else "") + literal(segment)
+                   for index, segment in enumerate(segments))
+
+
+def required_summary(required: list, path: str) -> str:
+    prefix = f"{path} | " if path else ""
+    return f"{prefix}required={schema_names(required)}"
+
+
+def json_nodes(value, depth: int, path=(), *, properties=False, prune_required=False) -> Iterator:
+    if not depth:
+        return
+    if isinstance(value, dict):
+        schema = not properties and is_json_schema(value)
+        for key, item in value.items():
+            child = path + (key,)
+            yield child, item, properties
+            if (prune_required and depth > 1 and schema and key == "required"
+                    and isinstance(item, list) and item and isinstance(item[0], str)
+                    and len(item[0]) <= MAX_COLUMNS
+                    and len(clean_line(required_summary(item, json_path(path)))) <= MAX_COLUMNS):
+                continue
+            yield from json_nodes(item, depth - 1, child, properties=schema and key == "properties",
+                                  prune_required=prune_required)
+    elif isinstance(value, list) and value:
+        child = path + (0,)
+        yield child, value[0], False
+        yield from json_nodes(value[0], depth - 1, child, prune_required=prune_required)
+
+
+def schema_names(value: list) -> str:
+    names = []
+    for name in value[:16]:
+        if isinstance(name, str):
+            names.append(literal(name if len(name) <= MAX_COLUMNS else shortened(name, MAX_COLUMNS)))
+    if len(value) > 16:
+        names.append("...")
+    return "[" + ",".join(names) + "]"
+
+
+def nested_json_schema(value, depth: int, display: Display, *, values: bool, prune_required: bool) -> None:
+    # Check the traversal budget independently of how many rows fit in the display.
+    nodes = list(islice(json_nodes(value, depth, prune_required=prune_required), MAX_JSON_NODES + 1))
+    if len(nodes) > MAX_JSON_NODES:
+        display.truncate("json_node_limit")
+        nodes.pop()
+
+    def required(item, path: str) -> bool:
+        if is_json_schema(item) and isinstance(item.get("required"), list):
+            return display.add(required_summary(item["required"], path))
+        return True
+
+    if not required(value, ""):
+        return
+    for segments, item, property_definition in nodes:
+        path = json_path(segments)
+        shape = value_shape(item)
+        if property_definition and isinstance(item, dict):
+            declared = item.get("type")
+            if isinstance(declared, str):
+                shape += f" declared_type={literal(declared)}"
+            elif isinstance(declared, list):
+                shape += f" declared_type={schema_names(declared)}"
+            ref = item.get("$ref")
+            if isinstance(ref, str):
+                shape += f" $ref={literal(ref)}"
+        if not add_json_shape(display, f"{path} | {shape}", item, values=values) or not required(item, path):
+            return
+
+
+def json_schema(value, display: Display, depth: int = 1, *, values=False, prune_required=False) -> None:
+    def keys(obj: dict) -> None:
+        for key, item in obj.items():
+            if not add_json_shape(display, f"{literal(key)} | {value_shape(item)}", item, values=values):
+                break
+
+    add_json_shape(display, "mode=json-schema " + value_shape(value), value, values=values)
+    if depth > 1:
+        nested_json_schema(value, depth, display, values=values, prune_required=prune_required)
+    elif isinstance(value, dict):
+        keys(value)
+    elif isinstance(value, list) and value:
+        add_json_shape(display, f"first_element {value_shape(value[0])}", value[0], values=values)
+        if isinstance(value[0], dict):
+            keys(value[0])
+
+
+def compact_cell(value):
+    text = value if isinstance(value, str) else literal(value)
+    if len(text) > 200:
+        return shortened(text, 200), True
+    return value, False
+
+
+def fit_string(value: str, space: int) -> str | None:
+    if len(literal(TRUNCATION)) > space:
+        return None
+    low, high = 0, min(len(value), 200 - len(TRUNCATION))
+    while low < high:
+        mid = (low + high + 1) // 2
+        if len(literal(value[:mid] + TRUNCATION)) <= space:
+            low = mid
+        else:
+            high = mid - 1
+    return literal(value[:low] + TRUNCATION)
+
+
+def record_line(record) -> tuple[str, int, int]:
+    if not isinstance(record, dict):
+        value, clipped = compact_cell(record)
+        cell = literal(value)
+        if len(cell) > MAX_COLUMNS:
+            return fit_string(value, MAX_COLUMNS), 1, 0
+        return cell, int(clipped), 0
+
+    fields = []
+    length = 2
+    clipped_count = omitted = 0
+    for key, value in record.items():
+        key_prefix = literal(key) + ":"
+        cell, clipped = compact_cell(value)
+        encoded = literal(cell)
+        room = MAX_COLUMNS - length - len(key_prefix) - int(bool(fields))
+        if len(encoded) > room:
+            if isinstance(cell, str):
+                encoded = fit_string(cell[:-len(TRUNCATION)] if clipped else cell, room)
+            else:
+                encoded = None
+            if encoded is None:
+                omitted += 1
+                continue
+            clipped = True
+        fields.append(key_prefix + encoded)
+        length += len(fields[-1]) + int(len(fields) > 1)
+        clipped_count += int(clipped)
+    return "{" + ",".join(fields) + "}", clipped_count, omitted
+
+
+def sample_records(records: Iterator, limit: int, display: Display) -> None:
+    display.add("sample_records (order not guaranteed)")
+    shown = cells = omitted = 0
+    for record in islice(records, limit):
+        line, clipped, dropped = record_line(record)
+        if not display.add(line):
+            break
+        shown += 1
+        cells += clipped
+        omitted += dropped
+    display.metadata["records_shown"] = str(shown)
+    if cells or omitted:
+        display.truncate("record_limit")
+        display.metadata.update(cells_truncated=str(cells), fields_omitted=str(omitted))
+
+
+def duckdb_rows(result: Captured) -> list[dict]:
+    # The CLI emits nothing for an empty result. On a byte cap, keep only complete JSON rows.
+    try:
+        if not result.stdout.strip():
+            return []
+        if not result.stopped:
+            rows = json.loads(result.stdout)
+            if isinstance(rows, list) and all(isinstance(row, dict) for row in rows):
+                return rows
+            raise ValueError("expected an array of objects")
+
+        text = decode(result.stdout).lstrip()
+        rows = []
+        decoder = json.JSONDecoder()
+        pos = 1
+        if text.startswith("["):
+            while pos < len(text):
+                pos = WHITESPACE.match(text, pos).end()
+                try:
+                    row, pos = decoder.raw_decode(text, pos)
+                except ValueError:
+                    break
+                if not isinstance(row, dict):
+                    break
+                rows.append(row)
+                pos = WHITESPACE.match(text, pos).end()
+                if text[pos:pos + 1] != ",":
+                    break
+                pos += 1
+        return rows
+    except (ValueError, RecursionError) as error:
+        raise PeekError(f"duckdb returned invalid JSON: {error}", 1) from error
+
+
+def sql_string(value: str) -> str:
+    return "'" + value.replace("'", "''") + "'"
+
+
+def duckdb_data(path: str, operation: str, limit: int, columns: str | None, timeout: float, display: Display) -> None:
+    tool = require_tool("duckdb")
+    extension = os.path.splitext(path)[1].lower()
+    function, options = {
+        ".parquet": ("read_parquet", ""),
+        ".csv": ("read_csv_auto", ""),
+        ".tsv": ("read_csv_auto", ", delim='\t'"),
+        ".jsonl": ("read_json_auto", ", format='newline_delimited'"),
+        ".ndjson": ("read_json_auto", ", format='newline_delimited'"),
+    }[extension]
+    reader_path = path.translate(GLOB_LITERALS)
+    reader = f"{function}({sql_string(reader_path)}{options})"
+    describe = f"DESCRIBE SELECT * FROM {reader};"
+    # DuckDB checks both the exact glob pattern and each resolved file against allowed_paths.
+    allowed = ", ".join(map(sql_string, dict.fromkeys((path, reader_path))))
+    settings = (
+        "SET autoinstall_known_extensions=false; SET autoload_known_extensions=false; "
+        f"SET temp_directory=''; SET allowed_paths=[{allowed}]; SET enable_external_access=false; "
+    )
+
+    def query(sql: str) -> Captured:
+        return backend([tool, ":memory:", "-init", "/dev/null", "-batch", "-bail", "-json", "-c", settings + sql],
+                       timeout, display)
+
+    if operation == "schema":
+        result = query(describe)
+        display.add("inferred_schema (DuckDB DESCRIBE)")
+        for row in duckdb_rows(result):
+            if not display.add(f"{literal(row.get('column_name'))} | {row.get('column_type')}"):
+                break
+    elif operation == "count":
+        for row in duckdb_rows(query(f"SELECT COUNT(*) AS record_count FROM {reader};")):
+            display.add(f"record_count={row['record_count']}")
+    else:
+        projection = "*"
+        if columns is not None:
+            result = query(describe)
+            if result.stopped:
+                raise PeekError("cannot validate --cols because the DuckDB schema exceeded the capture budget")
+            known = {row.get("column_name") for row in duckdb_rows(result)}
+            names = columns.split(",")
+            for name in names:
+                if name not in known:
+                    raise PeekError(f"unknown column {literal(name)}")
+            projection = ", ".join('"' + name.replace('"', '""') + '"' for name in names)
+        records = duckdb_rows(query(f"SELECT {projection} FROM {reader} LIMIT {limit};"))
+        sample_records(iter(records), limit, display)
+
+
+YAML_SCHEMA = (
+    '(select(tag == "!!map") | {"type": tag, "length": length, "keys": keys}), '
+    '(select(tag == "!!seq") | {"type": tag, "length": length}), '
+    '(select(tag != "!!map" and tag != "!!seq") | {"type": tag})'
+)
+
+
+def yaml_data(tool: str, path: str, operation: str, limit: int, timeout: float, display: Display) -> None:
+    expression = YAML_SCHEMA if operation == "schema" else (
+        f'(select(tag == "!!seq") | .[0:{limit}]), (select(tag != "!!seq") | [.])'
+    )
+    result = backend([tool, "-o=json", "-I=0", "-N", "--", expression, path], timeout, display)
+    documents = json_lines(result, "yq")
+    if operation == "schema":
+        display.add("mode=yaml-schema")
+        for number, document in enumerate(documents, 1):
+            if not isinstance(document, dict) or not isinstance(document.get("type"), str):
+                raise PeekError("yq returned invalid schema metadata", 1)
+            keys = document.get("keys", [])
+            if not isinstance(keys, list):
+                raise PeekError("yq returned an invalid schema key list", 1)
+            shape = f"document={number} type={document['type']}"
+            if "length" in document:
+                shape += f" len={document['length']}"
+            if not display.add(shape):
+                break
+            for key in keys:
+                if not display.add(f"key={literal(key)}"):
+                    break
+            if display.full:
+                break
+    else:
+        sample_records((record for document in documents for record in document), limit, display)
+
+
+def data_command(args, display: Display) -> None:
+    path, size = input_path(args.path)
+    extension = os.path.splitext(path)[1].lower()
+    limit = max(1, min(30, args.limit))
+    if args.depth is not None and (args.operation != "schema" or extension != ".json"):
+        raise PeekError("--depth requires data schema on JSON")
+    if args.cols is not None and (args.operation != "head" or extension not in DATA_EXTENSIONS):
+        raise PeekError("--cols requires data head on CSV, TSV, Parquet, JSONL, or NDJSON")
+    if extension in DATA_EXTENSIONS:
+        duckdb_data(path, args.operation, limit, args.cols, args.timeout, display)
+    elif extension == ".json":
+        value = read_json(path, size, DATA_JSON_BYTES)
+        if args.operation == "schema":
+            json_schema(value, display, args.depth or 1)
+        elif args.operation == "count":
+            display.add(f"record_count={len(value) if isinstance(value, list) else 1}")
+        else:
+            sample_records(iter(value) if isinstance(value, list) else iter((value,)), limit, display)
+    elif extension in {".yaml", ".yml"}:
+        if args.operation == "count":
+            raise PeekError("YAML supports data schema and data head")
+        yaml_data(require_tool("yq"), path, args.operation, limit, args.timeout, display)
+    else:
+        raise PeekError(f"unsupported data extension: {extension or '(none)'}")
+
+
+def pdf_outline(path: str, timeout: float, display: Display) -> None:
+    info = backend([require_tool("pdfinfo"), path], timeout, display)
+    text = backend([require_tool("pdftotext"), "-f", "1", "-l", "2", path, "-"], timeout, display)
+    display.add("mode=pdf-first-two-pages")
+    for line in decode(info.stdout).splitlines():
+        if line.startswith(("Pages:", "Title:")):
+            display.add(re.sub(r":\s+", ": ", line, count=1))
+    if not text.stdout.strip() and not text.stopped:
+        display.add("warning: empty text extraction (possibly scanned/image PDF)")
+        return
+    for page, content in enumerate(decode(text.stdout).split("\f")[:2], 1):
+        if not content.strip():
+            continue
+        if not display.add(f"page={page}"):
+            return
+        for line in content.strip("\r\n").splitlines():
+            if not display.add(line):
+                return
+
+
+def plain_outline(path: str, size: int, display: Display, *, yaml_fallback: bool = False) -> None:
+    mode = "yaml-text-fallback (yq unavailable)" if yaml_fallback else "plain-text"
+    display.add(f"mode={mode} size_bytes={size} preview_lines=20")
+    write_slice(path, 1, 20, display)
+
+
+def outline_file(filename: str, depth: int, timeout: float, display: Display, *, all_tags: bool, values: bool) -> None:
+    path, size = input_path(filename)
+    extension = os.path.splitext(path)[1].lower()
+    _, language = shebang_language(path)
+    if extension in CODE_EXTENSIONS or language:
+        code_outline(path, timeout, display, language=language, all_tags=all_tags)
+    elif extension in {".md", ".mdx", ".markdown"}:
+        markdown_outline(path, display)
+    elif extension == ".json":
+        if size > OUTLINE_JSON_BYTES:
+            display.add(f"mode=json-size-only size_bytes={size}")
+            display.add("Use ag-peek data <file> schema or a bounded jq --stream preview.")
+            display.truncate("file_size_limit")
+        else:
+            json_schema(read_json(path, size, OUTLINE_JSON_BYTES), display, depth,
+                        values=values, prune_required=True)
+    elif extension in {".yaml", ".yml"}:
+        tool = resolve_tool("yq")
+        if tool:
+            yaml_data(tool, path, "schema", 10, timeout, display)
+        else:
+            plain_outline(path, size, display, yaml_fallback=True)
+    elif extension in DATA_EXTENSIONS:
+        duckdb_data(path, "schema", 10, None, timeout, display)
+    elif extension == ".pdf":
+        pdf_outline(path, timeout, display)
+    elif extension in {".docx", ".rtf"}:
+        text = backend([require_tool("textutil"), "-convert", "txt", "-stdout", path], timeout, display)
+        display.add("mode=extracted-text")
+        for line in decode(text.stdout).splitlines():
+            if not display.add(line):
+                break
+    else:
+        plain_outline(path, size, display)
+
+
+def outline_command(args, display: Display) -> int:
+    count = len(args.paths)
+    if count > MAX_OUTLINE_FILES:
+        raise PeekError(f"outline accepts at most {MAX_OUTLINE_FILES} files")
+    if count == 1:
+        outline_file(args.paths[0], args.depth, args.timeout, display, all_tags=args.all, values=args.values)
+        return 0
+
+    deadline = time.monotonic() + args.timeout
+    headers = []
+    name_columns = MAX_COLUMNS - 8
+    name_bytes = MAX_SECTION_HEADER_BYTES - 9
+    for path in args.paths:
+        name = clean_line(path)
+        if len(name) > name_columns:
+            name = shortened(name, name_columns)
+            display.truncate("line_limit")
+        clipped = shortened_utf8(name, name_bytes)
+        if len(clipped) > name_columns:
+            # The ASCII marker can add columns when it replaces multibyte characters.
+            clipped = shortened_utf8(name, name_columns)
+        if clipped != name:
+            display.truncate("line_limit")
+        headers.append(f"=== {clipped} ===\n".encode("utf-8"))
+
+    first_error = 0
+    header_bytes = sum(map(len, headers))
+    for index, (path, header) in enumerate(zip(args.paths, headers)):
+        pending = count - index
+        # Reserve the remaining header/status pairs and the global footer before sharing the payload.
+        payload_lines = MAX_LINES - len(display.lines) - 2 * pending - 1
+        payload_bytes = MAX_BYTES - display.bytes - header_bytes - MAX_FOOTER_BYTES * (pending + 1)
+        section = Display(payload_lines // pending + 1, payload_bytes // pending + MAX_FOOTER_BYTES,
+                          deadline=deadline)
+        code = 0
+        try:
+            section.check_deadline()
+            outline_file(path, args.depth, args.timeout, section, all_tags=args.all, values=args.values)
+            section.check_deadline()
+        except (PeekError, OSError, ValueError, RecursionError) as error:
+            code = report_error(section, error)
+        first_error = first_error or code
+        if section.reason:
+            display.truncate(section.reason)
+        footer = section.footer(code, "file")
+        display.lines.extend([header, *section.lines, footer])
+        display.bytes += len(header) + section.bytes + len(footer)
+        header_bytes -= len(header)
+    return first_error
+
+
+def walk_entries(path: str, depth: int, hidden: bool, display: Display) -> Iterator[str]:
+    remaining = MAX_WALK_ENTRIES
+
+    def scan(directory: str, levels: int) -> Iterator[str]:
+        nonlocal remaining
+        with os.scandir(directory) as entries:
+            for entry in entries:
+                remaining -= 1
+                visible = entry.name not in MAP_IGNORES and (hidden or not entry.name.startswith("."))
+                if visible:
+                    yield entry.path
+                if not remaining:
+                    display.reason = "scan_limit"
+                    return
+                if visible and levels > 1 and entry.is_dir(follow_symlinks=False):
+                    yield from scan(entry.path, levels - 1)
+                    if not remaining:
+                        return
+
+    yield from scan(path, depth)
+
+
+def fd_entries(fd: str, path: str, depth: int, hidden: bool, timeout: float, display: Display) -> list[str]:
+    argv = [fd, "--max-depth", str(depth), "--color=never", "--no-ignore", "--absolute-path", "--print0", "--threads=1"]
+    if hidden:
+        argv.append("--hidden")
+    for name in MAP_IGNORES:
+        argv.extend(("--exclude", name))
+    result = backend(argv + ["--", "", path], timeout, display)
+    return [os.fsdecode(entry) for entry in result.stdout.split(b"\0")[:-1] if entry]
+
+
+def map_command(args, display: Display) -> None:
+    path, _ = input_path(args.path, directory=True)
+    depth = max(1, min(8, args.depth))
+    display.max_lines = 80
+    fd = resolve_tool("fd")
+    display.add(f"mode=map backend={'fd' if fd else 'os.scandir'} depth={depth} hidden={str(args.hidden).lower()} "
+                f"symlinks=listed-not-followed gitignore=off")
+    display.add("ignore=" + ",".join(MAP_IGNORES))
+    if args.stats:
+        stats = backend(
+            [require_tool("scc"), "--no-gitignore", "--no-ignore",
+             "--exclude-dir", ",".join(MAP_IGNORES), "--", path],
+            args.timeout, display,
+        )
+        display.add("stats=scc")
+        lines = decode(stats.stdout).splitlines()
+        for line in lines[:12]:
+            display.add(line)
+        if len(lines) > 12:
+            display.truncate("stats_line_limit")
+
+    if fd:
+        entries = fd_entries(fd, path, depth, args.hidden, args.timeout, display)
+    else:
+        entries = walk_entries(path, depth, args.hidden, display)
+    relative_paths = nsmallest(
+        display.max_lines + 1, (os.path.relpath(entry, path) for entry in entries),
+        key=lambda entry: entry.split(os.sep),
+    )
+    for entry in relative_paths:
+        try:
+            mode = os.lstat(os.path.join(path, entry)).st_mode
+        except FileNotFoundError:
+            continue
+        suffix = "@" if stat.S_ISLNK(mode) else "/" if stat.S_ISDIR(mode) else ""
+        if not display.add(entry + suffix):
+            break
+    display.metadata["partial"] = str(display.reason is not None).lower()
+
+
+def positive_timeout(value: str) -> float:
+    try:
+        seconds = float(value)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError("must be a positive finite number") from error
+    if not math.isfinite(seconds) or seconds <= 0:
+        raise argparse.ArgumentTypeError("must be a positive finite number")
+    return seconds
+
+
+def parser() -> ArgumentParser:
+    root = ArgumentParser(prog="ag-peek", description="Bounded read-only previews of local files.", allow_abbrev=False)
+    root.add_argument("--timeout", type=positive_timeout, default=10.0, metavar="SECONDS")
+    subcommands = root.add_subparsers(dest="command", required=True)
+
+    def command(name, function, help_text) -> ArgumentParser:
+        sub = subcommands.add_parser(name, help=help_text, allow_abbrev=False)
+        sub.add_argument("--timeout", type=positive_timeout, default=argparse.SUPPRESS, metavar="SECONDS")
+        sub.set_defaults(run=function)
+        return sub
+
+    slice_parser = command("slice", slice_command, "show numbered physical lines")
+    slice_parser.add_argument("path")
+    slice_parser.add_argument("range", nargs="?", metavar="start:end")
+    slice_parser.add_argument("--lines", metavar="start:end")
+    outline_parser = command("outline", outline_command, "show one or more file outlines or bounded previews")
+    outline_parser.add_argument("paths", nargs="+", metavar="FILE")
+    outline_parser.add_argument("--depth", type=int, choices=range(1, 5), default=1)
+    outline_parser.add_argument("--values", action="store_true", help="append bounded scalar values for JSON leaves")
+    outline_parser.add_argument("--all", action="store_true", help="keep raw tag order when a code outline overflows")
+    symbol_parser = command("symbol", symbol_command, "look up a symbol within a file")
+    symbol_parser.add_argument("path")
+    symbol_parser.add_argument("name")
+    map_parser = command("map", map_command, "list directory entries")
+    map_parser.add_argument("path", nargs="?", default=".")
+    map_parser.add_argument("--depth", type=int, default=3)
+    map_parser.add_argument("--stats", action="store_true")
+    map_parser.add_argument("--hidden", action="store_true")
+    search_parser = command("search", search_command, "search text with bounded matches and per-file counts")
+    search_parser.add_argument("pattern")
+    search_parser.add_argument("paths", nargs="*", default=["."])
+    search_parser.add_argument("-g", "--glob", dest="filters", action="append", default=[],
+                               type=lambda value: ("-g", value), metavar="GLOB")
+    search_parser.add_argument("-t", "--type", dest="filters", action="append",
+                               type=lambda value: ("-t", value), metavar="TYPE")
+    search_parser.add_argument("-F", "--fixed", action="store_true")
+    search_parser.add_argument("-i", "--ignore-case", action="store_true")
+    search_parser.add_argument("--hidden", action="store_true")
+    data_parser = command("data", data_command, "inspect records with fixed operations")
+    data_parser.add_argument("path")
+    data_parser.add_argument("operation", nargs="?", choices=("schema", "head", "count"), default="schema")
+    data_parser.add_argument("--limit", type=int, default=10)
+    data_parser.add_argument("--cols", metavar="c1,c2")
+    data_parser.add_argument("--depth", type=int, choices=range(1, 5))
+    return root
+
+
+def report_error(display: Display, error: Exception) -> int:
+    display.diagnostic(str(error))
+    if isinstance(error, PeekError):
+        return error.code
+    return 2 if isinstance(error, OSError) else 1
+
+
+def main() -> int:
+    display = Display()
+    code = 0
+    ctags_versions.clear()
+    try:
+        args = parser().parse_args()
+        code = args.run(args, display) or 0
+    except HelpRequested as help_request:
+        for line in str(help_request).splitlines():
+            if not display.add(line):
+                break
+    except (PeekError, OSError, ValueError, RecursionError) as error:
+        code = report_error(display, error)
+    sys.stdout.buffer.write(display.finish(code))
+    return code
+
+
+if __name__ == "__main__":
+    sys.exit(main())

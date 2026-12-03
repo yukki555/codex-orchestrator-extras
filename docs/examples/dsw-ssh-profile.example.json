@@ -1,0 +1,15 @@
+{
+  "version": 1,
+  "ssh_config_path": "~/.ssh/config.d/dsw_hosts.conf",
+  "known_hosts_path": "~/.config/codex-orchestrator/dsw_known_hosts",
+  "state_path": "~/.config/codex-orchestrator/dsw_ssh_sync_state.json",
+  "instances": [
+    {
+      "instance_id": "dsw-example-node-a",
+      "label": "Cluster-8GPU-A",
+      "slug": "cluster-8gpu-a",
+      "user": "root",
+      "allowed_ports": [22]
+    }
+  ]
+}

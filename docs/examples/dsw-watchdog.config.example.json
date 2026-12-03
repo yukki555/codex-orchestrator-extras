@@ -1,0 +1,31 @@
+{
+  "region_id": "cn-hangzhou",
+  "dsw_endpoint": "pai-dsw-vpc.cn-hangzhou.aliyuncs.com",
+  "paistudio_endpoint": "pai-vpc.cn-hangzhou.aliyuncs.com",
+  "parent_quota_id": "quota-parent-example",
+  "dsw_quota_id": "quota-dsw-example",
+  "poll_interval_s": 90,
+  "restart_cooldown_s": 240,
+  "max_consecutive_errors": 5,
+  "error_backoff_s": 600,
+  "state_dir": "/mnt/shared/_dsw_watchdog",
+  "on_start_command": "bash /mnt/shared/_dsw_watchdog/ensure_keepalive.sh",
+  "instances": [
+    {
+      "id": "dsw-example-node-a",
+      "label": "Cluster-8GPU-A",
+      "mode": "smart",
+      "ssh_user": "root",
+      "ssh_port": 22,
+      "enabled": true
+    },
+    {
+      "id": "dsw-example-node-b",
+      "label": "Cluster-8GPU-B",
+      "mode": "smart",
+      "ssh_user": "root",
+      "ssh_port": 22,
+      "enabled": true
+    }
+  ]
+}

@@ -1,0 +1,12 @@
+{
+  "name": "storage-audit",
+  "displayName": "Storage Audit",
+  "version": "0.2.0",
+  "description": "Large-scale POSIX and shared-storage auditing, DuckDB capacity analytics, object-storage inventory reporting, and FUSE-safe streaming shard archiving with SHA-256 verification.",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "审计指定共享存储或本地目录的容量、冷数据与小文件分布",
+    "基于已有扫描 CSV 用 DuckDB 下钻分析指定目录或后缀占用",
+    "将确认的冷数据目录安全分片归档到对象存储挂载点并做 SHA-256 校验"
+  ]
+}

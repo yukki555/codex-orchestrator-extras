@@ -1,0 +1,23 @@
+{
+  "builtin": "schedule",
+  "args": [
+    "CRON_TZ=Asia/Shanghai 0 22 * * *",
+    "agentapi",
+    "new-conversation",
+    "--",
+    "Follow ~/.gemini/config/skills/conversation-organizer/SKILL.md and ~/.gemini/config/skills/conversation-organizer/references/taxonomy.md to run the daily lossless conversation curation and 24-hour work digest:\n1. Run incremental audit with a backup snapshot:\n   python3 -B \"$HOME/.gemini/config/skills/conversation-organizer/scripts/conv_curator.py\" audit --only-needs-attention --stale-hours 23.5 --recent-hours 24 --out-json \"$HOME/.gemini/antigravity/brain/$ANTIGRAVITY_CONVERSATION_ID/scratch/conv_audit.json\"\n2. Inspect entries and recent_activity, fix missing category prefixes/tags or drifted titles, and apply the conservative lossless archive policy (never delete; preserve pinned, running, and active milestone threads).\n3. Write plan.json under your scratch dir, run apply --dry-run, apply, and verify --recent-hours 24.\n4. Deliver a concise daily digest covering 24h stats, progress highlights, open threads, and verification summary."
+  ],
+  "restart_policy": "always",
+  "display_name": "Daily Conversation Organizer",
+  "description": "Nightly scheduled job to curate Antigravity conversation titles/tags, losslessly archive completed handoff hops and stale one-off queries, and generate a 24-hour work digest.",
+  "agent_permissions": {
+    "access_grants": [
+      "command(python3 -B /Users/YOUR_USER/.gemini/config/skills/conversation-organizer/scripts/conv_curator.py audit)",
+      "command(python3 -B /Users/YOUR_USER/.gemini/config/skills/conversation-organizer/scripts/conv_curator.py apply)",
+      "command(python3 -B /Users/YOUR_USER/.gemini/config/skills/conversation-organizer/scripts/conv_curator.py verify)",
+      "read_file(/Users/YOUR_USER/.gemini/config/skills/conversation-organizer)",
+      "read_file(/Users/YOUR_USER/.gemini/antigravity/brain)",
+      "write_file(/Users/YOUR_USER/.gemini/antigravity/brain)"
+    ]
+  }
+}

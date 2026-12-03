@@ -1,0 +1,32 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+.pytest_cache/
+.venv/
+venv/
+
+# macOS / Editors
+.DS_Store
+.vscode/
+.idea/
+
+# Local runtime state, backups, and secrets (never commit real host configs)
+*.bak
+*.bak-*
+*.lock
+*.log
+*.duckdb
+*.duckdb.wal
+.env
+.env.*
+profiles.json
+clusters.json
+dsw_known_hosts
+dsw_ssh_profile.json
+dsw_ssh_sync_state.json
+endpoints.json
+status.json
+state.json
+events.jsonl*
+hosts.tsv
