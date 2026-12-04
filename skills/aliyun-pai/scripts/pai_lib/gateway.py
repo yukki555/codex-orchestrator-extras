@@ -30,8 +30,18 @@ _SSH_255_REJECTION_MARKERS = (
     "host key verification failed", "remote host identification has changed", "permission denied",
     "authentication failed",
 )
+_SSH_CONNECTION_ERROR = re.compile(
+    r"^(?:ssh: (?:connect to host .+ port \d+:|could not resolve hostname )"
+    r"|(?:kex|ssh)_exchange_identification:|banner exchange:|connection timed out during banner exchange"
+    r"|unable to negotiate with .+ port \d+:)",
+    re.I | re.M,
+)
 _SSH_RETRY_DELAYS = (0.3, 0.8)
 _MUX_RESET_TIMEOUT = 3
+
+
+class _GatewayConnectionError(RuntimeError):
+    pass
 
 
 def gateway_address(config):
@@ -95,11 +105,11 @@ def ssh_command(config, *python_args, require_sdk=True):
     return command
 
 
-def _ssh_command(config, *python_args, require_sdk=True):
+def _ssh_command(config, *python_args, require_sdk=True, connect_timeout=10):
     target, port = gateway_address(config)
     options = string_list(config.get("gateway_ssh_options", []), "gateway_ssh_options")
     safe_options = {
-        "addressfamily", "compression", "controlmaster", "controlpath", "controlpersist",
+        "addressfamily", "compression", "connecttimeout", "controlmaster", "controlpath", "controlpersist",
         "hostkeyalias", "identitiesonly", "identityagent", "identityfile", "loglevel",
         "serveralivecountmax", "serveraliveinterval", "stricthostkeychecking",
         "userknownhostsfile", "globalknownhostsfile",
@@ -121,7 +131,13 @@ def _ssh_command(config, *python_args, require_sdk=True):
         key = key.lower()
         if not separator or key not in safe_options or not value:
             raise ValueError("Unsupported gateway SSH option")
-        parsed.extend(("-o", option))
+        if key == "connecttimeout":
+            if not re.fullmatch(r"[1-9][0-9]*", value):
+                raise ValueError("SSH ConnectTimeout must be a positive integer in seconds")
+            if key not in option_names:
+                connect_timeout = int(value)
+        else:
+            parsed.extend(("-o", option))
         option_names.add(key)
     if "serveraliveinterval" not in option_names:
         parsed.extend(("-o", "ServerAliveInterval=30"))
@@ -136,7 +152,7 @@ def _ssh_command(config, *python_args, require_sdk=True):
             parsed.extend(("-o", "ControlPersist=120s"))
         parsed.extend(("-o", f"ControlPath={mux_socket}"))
     # OpenSSH sends a single remote shell command. Quote each remote argv word.
-    command = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-p", str(port),
+    command = ["ssh", "-o", "BatchMode=yes", "-o", f"ConnectTimeout={connect_timeout}", "-p", str(port),
                *parsed, "--", target, shlex.join(_remote_python(config, python_args, require_sdk))]
     return command, mux_socket
 
@@ -145,10 +161,18 @@ def json_bytes(value):
     return json.dumps(value, ensure_ascii=True, allow_nan=False).encode("utf-8")
 
 
-def worker_result(output, errors, code):
+def worker_result(output, errors, code, *, failover=False, read_only=False):
     if code:
-        message = redact_secrets(errors.decode("utf-8", errors="replace"))[-LOG_BYTES:]
-        raise RuntimeError(f"Worker exited with {code}" + (f": {message}" if message else ""))
+        stderr = errors.decode("utf-8", errors="replace")
+        error_type = RuntimeError
+        if failover and code == 255 and not output and (
+            (read_only and not stderr)
+            or (_SSH_CONNECTION_ERROR.search(stderr)
+                and not any(marker in stderr.lower() for marker in _SSH_255_REJECTION_MARKERS))
+        ):
+            error_type = _GatewayConnectionError
+        message = redact_secrets(stderr)[-LOG_BYTES:]
+        raise error_type(f"Worker exited with {code}" + (f": {message}" if message else ""))
     text = output.decode("utf-8", errors="replace")
     try:
         result = object_value(json.loads(text), "worker response")
@@ -232,9 +256,10 @@ def _reset_mux_socket(target, port, socket_path):
             socket_path.unlink(missing_ok=True)
 
 
-def _run_request(command, frame, timeout, *, env=None, retry_ssh=False, mux_target=None, mux_socket=None):
+def _run_request(command, frame, timeout, *, env=None, retry_ssh=False, failover=False,
+                 mux_target=None, mux_socket=None):
     deadline = None if timeout is None else time.monotonic() + timeout
-    retry_delays = iter(_SSH_RETRY_DELAYS if retry_ssh else ())
+    retry_delays = iter(_SSH_RETRY_DELAYS if retry_ssh and not failover else ())
     while True:
         remaining = None if deadline is None else deadline - time.monotonic()
         if remaining is not None and remaining <= 0:
@@ -243,9 +268,10 @@ def _run_request(command, frame, timeout, *, env=None, retry_ssh=False, mux_targ
             completed = subprocess.run(command, input=frame, capture_output=True, check=False,
                                        timeout=remaining, shell=False, env=env)
         except subprocess.TimeoutExpired:
+            # This deadline covers the whole worker. OpenSSH reports connection setup failures separately.
             raise _timeout_error(timeout) from None
         delay = next(retry_delays, None)
-        if delay is None or not _is_transient_ssh_255(completed.returncode, completed.stderr):
+        if delay is None or completed.stdout or not _is_transient_ssh_255(completed.returncode, completed.stderr):
             break
         if deadline is not None:
             # The control command has its own timeout. Leave room for cleanup and backoff.
@@ -257,17 +283,46 @@ def _run_request(command, frame, timeout, *, env=None, retry_ssh=False, mux_targ
         if deadline is not None and deadline - time.monotonic() <= delay:
             break
         time.sleep(delay)
-    return worker_result(completed.stdout, completed.stderr, completed.returncode)
+    return worker_result(completed.stdout, completed.stderr, completed.returncode,
+                         failover=failover, read_only=retry_ssh)
+
+
+def _run_gateway(config, timeout, attempt):
+    # The configured primary address can include an explicit port override.
+    candidates = config.get("gateway_candidates", [])[1:]
+    addresses = list(dict.fromkeys(gateway_address(candidate) for candidate in (config, *candidates)))
+    if len(addresses) == 1:
+        return attempt(config, timeout, 10, False)
+
+    deadline = None if timeout is None else time.monotonic() + timeout
+    remaining = timeout
+    for index, (target, port) in enumerate(addresses):
+        selected = {**config, "gateway_ssh_target": target, "gateway_ssh_port": port}
+        try:
+            return attempt(selected, remaining, 5, index < len(addresses) - 1)
+        except _GatewayConnectionError:
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise
+
+
+def _run_gateway_request(config, frame, timeout, kind, *, require_sdk=True, retry_ssh=False):
+    def attempt(selected, remaining, connect_timeout, failover):
+        command, mux_socket = _ssh_command(selected, "-c", BOOTSTRAP, kind, require_sdk=require_sdk,
+                                           connect_timeout=connect_timeout)
+        return _run_request(command, frame, remaining, retry_ssh=retry_ssh, failover=failover,
+                            mux_target=command[-2], mux_socket=mux_socket)
+
+    return _run_gateway(config, timeout, attempt)
 
 
 def run_sdk_subprocess(request):
     config = request["config"]
     timeout = request.get("timeout_s")
     if config.get("gateway_ssh_target"):
-        command, mux_socket = _ssh_command(config, "-c", BOOTSTRAP, "sdk")
-        retry_ssh = request.get("action") in ("preflight", "probe", "lookup", "triage", "server_dry_run", "cancel")
-        return _run_request(command, _frame(request), timeout, retry_ssh=retry_ssh,
-                            mux_target=command[-2], mux_socket=mux_socket)
+        retry_ssh = request.get("action") in ("preflight", "probe", "lookup", "triage", "server_dry_run")
+        return _run_gateway_request(config, _frame(request), timeout, "sdk", retry_ssh=retry_ssh)
     return _run_local(config, "_sdk_worker", request, timeout)
 
 
@@ -286,20 +341,26 @@ def run_ctl_local(config, command, payload, *, timeout_s=None):
 
 def run_ctl_gateway(config, command, payload, *, timeout_s=None):
     require_sdk = command not in ("host", "mounts", "snapshot")
-    ssh, mux_socket = _ssh_command(config, "-c", BOOTSTRAP, "ctl", require_sdk=require_sdk)
     retry_ssh = command in ("quota", "jobs", "inspect", "events", "logs", "triage", "dsw", "host",
-                            "mounts", "snapshot", "overview", "plan", "stop")
-    return _run_request(ssh, _frame([config, command, payload]), timeout_s, retry_ssh=retry_ssh,
-                        mux_target=ssh[-2], mux_socket=mux_socket)
+                            "mounts", "snapshot", "overview", "plan")
+    return _run_gateway_request(config, _frame([config, command, payload]), timeout_s, "ctl",
+                                require_sdk=require_sdk, retry_ssh=retry_ssh)
 
 
 def run_transfer_gateway(config, spec, *, timeout_s=None):
-    from .transfer import install_transfer, pack_tree, transfer_locations, unpack_tree
-
-    command = ssh_command(config, "-c", BOOTSTRAP, "transfer")
     frame = _frame(spec)
     if spec.get("mirror"):
-        return _run_request(command, frame, timeout_s)
+        return _run_gateway_request(config, frame, timeout_s, "transfer")
+
+    def attempt(selected, remaining, connect_timeout, failover):
+        command, _ = _ssh_command(selected, "-c", BOOTSTRAP, "transfer", connect_timeout=connect_timeout)
+        return _run_transfer(command, frame, spec, remaining, failover=failover)
+
+    return _run_gateway(config, timeout_s, attempt)
+
+
+def _run_transfer(command, frame, spec, timeout_s, *, failover):
+    from .transfer import install_transfer, pack_tree, transfer_locations, unpack_tree
 
     _, local = transfer_locations(spec)
     with tempfile.TemporaryFile() as errors, subprocess.Popen(
@@ -326,7 +387,8 @@ def run_transfer_gateway(config, spec, *, timeout_s=None):
                 pack_tree(process.stdin, *local, spec)
                 process.stdin.close()
                 output = process.stdout.read()
-                return worker_result(output, read_tail_after_wait(process, errors), process.returncode)
+                return worker_result(output, read_tail_after_wait(process, errors), process.returncode,
+                                     failover=failover)
 
             process.stdin.close()
             with tempfile.TemporaryDirectory() as temporary:
@@ -354,7 +416,7 @@ def run_transfer_gateway(config, spec, *, timeout_s=None):
                 output = b""
             stderr = read_tail_after_wait(process, errors)
             if process.returncode or output:
-                return worker_result(output, stderr, process.returncode)
+                return worker_result(output, stderr, process.returncode, failover=failover)
             raise ValueError(f"Transfer stream failed: {error}") from None
         except BaseException:
             kill()

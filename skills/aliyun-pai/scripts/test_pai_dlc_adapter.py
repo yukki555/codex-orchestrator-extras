@@ -333,9 +333,14 @@ class AdapterTest(unittest.TestCase):
         workspace.mkdir()
         agents = workspace / "AGENTS.md"
         agents.write_text("Hangzhou: ssh root@generic.invalid\n"
-                          "Hangzhou-2PPU: ssh operator@gateway.invalid -p 2222\n")
+                          "Hangzhou-Serving: ssh operator@excluded.invalid -p 2222\n"
+                          "Hangzhou-Secondary: ssh operator@gateway.invalid -p 2222\n")
         (workspace / "aliyun-pai.local.json").write_text(json.dumps({"profiles": {
-            "task-pool": {"extends": "hz", "agents_md_label": ["Hangzhou-2PPU", "Hangzhou"]},
+            "task-pool": {
+                "extends": "hz",
+                "agents_md_label": ["Hangzhou-Serving", "Hangzhou-Secondary", "Hangzhou"],
+                "off_limits_labels": ["Hangzhou-Serving"],
+            },
         }}))
         cfg = {"profile": "task-pool", "gateway_ssh_target": "AUTO"}
         with patch.object(adapter, "run_sdk_subprocess", side_effect=lambda request: request["config"]):
@@ -345,6 +350,8 @@ class AdapterTest(unittest.TestCase):
                 effective = adapter.dispatch(self.request("probe", config=cfg, workspace_dir=str(workspace)), "probe")
                 self.assertEqual(effective["gateway_ssh_target"], "operator@gateway.invalid")
                 self.assertEqual(effective["gateway_ssh_port"], 2222)
+                self.assertEqual([entry["gateway_ssh_target"] for entry in effective["gateway_candidates"]],
+                                 ["operator@gateway.invalid", "root@generic.invalid"])
                 self.assertEqual(effective["endpoint"], "pai-dlc-vpc.cn-hangzhou.aliyuncs.com")
                 self.assertEqual(effective["paistudio_endpoint"], "pai-vpc.cn-hangzhou.aliyuncs.com")
                 self.assertEqual(effective["dsw_endpoint"], "pai-dsw-vpc.cn-hangzhou.aliyuncs.com")
@@ -359,6 +366,12 @@ class AdapterTest(unittest.TestCase):
                     "profile": "task-pool", "workspace_dir": str(workspace), "disable_agents_md_gateway": True,
                 }), "probe")
                 self.assertIsNone(effective.get("gateway_ssh_target"))
+                effective = adapter.dispatch(self.request("probe", config={
+                    **cfg, "gateway_ssh_target": "pinned.invalid", "workspace_dir": str(workspace),
+                    "gateway_candidates": [{"gateway_ssh_target": "stale.invalid"}],
+                }), "probe")
+                self.assertEqual(effective["gateway_ssh_target"], "pinned.invalid")
+                self.assertNotIn("gateway_candidates", effective)
 
     def test_adapter_missing_auto_gateway_errors_or_falls_back_locally(self):
         missing = str(self.base / "missing.md")
@@ -1252,6 +1265,31 @@ class AdapterTest(unittest.TestCase):
                         self.assertTrue((local / "retain").exists())
                         self.assertFalse((local / "nested/skip.tmp").exists())
 
+    def test_auto_gateway_transfer_fails_over_after_connection_refusal(self):
+        self.enable_gateway()
+        ssh = self.base / "ssh"
+        ssh.write_text(ssh.read_text().replace("command = shlex", """
+if sys.argv[-2] == 'unreachable.invalid':
+    sys.stderr.write('ssh: connect to host unreachable.invalid port 22: Connection refused\\n')
+    sys.exit(255)
+command = shlex"""))
+        agents = self.base / "AGENTS.md"
+        agents.write_text("Hangzhou-Primary: ssh unreachable.invalid\n"
+                          "Hangzhou-8PPU: ssh gateway.invalid\n")
+        config = {**self.config, "profile": "hz", "gateway_ssh_target": "auto", "agents_file": str(agents),
+                  "dry_run": False}
+        source = self.root / "output"
+        source.mkdir()
+        (source / "result.txt").write_text("data")
+        local = self.base / "local"
+        local.mkdir()
+        pulled = self.invoke("pull", config=config, remote_out_dir="output", local_dest_dir=str(local))
+        self.assertTrue(pulled["ok"], pulled)
+        self.assertEqual((local / "result.txt").read_text(), "data")
+        mirrored = self.invoke("mirror", config=config, remote_out_dir="output", remote_mirror_dir="mirror")
+        self.assertTrue(mirrored["ok"], mirrored)
+        self.assertEqual((self.root / "mirror" / "result.txt").read_text(), "data")
+
     def test_protocol_transfer_fields(self):
         source = self.root / "output"
         source.mkdir()
@@ -1474,6 +1512,25 @@ class AdapterTest(unittest.TestCase):
                 self.assertEqual(warnings, ["ListNodes failed: timed out"] if isinstance(value, TimeoutError) else [])
                 studio.list_quotas.assert_called_once_with(workspace_id=None, quota_id="quota", verbose=True)
         sdk.jobs.assert_not_called()
+
+    def test_gateway_quota_unavailable_warns_without_exposing_exception_details(self):
+        config = {**self.config, "dry_run": False, "resource_id": "quota", "pod_gpu": 16,
+                  "gateway_ssh_target": "gateway.invalid", "gateway_sdk_paths": ["/remote/sdk"]}
+        secret = "private-value-from-sdk-error"
+        package = "alibabacloud_paistudio20220112"
+        for error, warning in (
+                (ModuleNotFoundError(f"No module named '{package}'\nTraceback: {secret}", name=package),
+                 f"ListQuotas unavailable because the PAIStudio SDK package {package} is missing."),
+                (RuntimeError(f"403 RAMForbidden\nTraceback: {secret}"),
+                 "ListQuotas unavailable. Check PAIStudio SDK availability and quota permissions on the gateway."),
+        ):
+            with self.subTest(error=type(error)):
+                studio = Mock(spec=[], side_effect=error)
+                result = probe(self.request("probe", config=config), Mock(), studio)
+                self.assertTrue(result["ok"])
+                self.assertEqual(result["warning"], warning)
+                self.assertEqual(result["cluster_capacity"]["capacity_source"], "max_concurrent_jobs")
+                studio.assert_called_once_with()
 
     def test_quota_headroom_ignores_zero_empty_nodes_for_cpu_only_ancestor_load(self):
         stats = {"EmptyNodeNum": 0, "AllocatedNodeNum": 43, "ActualMinNodeNum": 43}

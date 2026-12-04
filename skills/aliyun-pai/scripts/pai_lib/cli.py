@@ -467,18 +467,24 @@ def _prepare_config(config, command, paths, *, profile_set=None, offline=False):
             installed_sdk = importlib.util.find_spec(DLC.PACKAGE)
             path_sdk = paths and importlib.machinery.PathFinder.find_spec(DLC.PACKAGE, paths)
             needs_gateway = not (installed_sdk or path_sdk)
+    detected = None
     if gateway == "auto" or needs_gateway:
         if not profile:
             raise ValueError("--gateway auto requires a PAI profile")
         detected = resolve_gateway_from_agents_md(profile, agents_file=transport.get("agents_file"),
                                                   profile_set=profile_set)
         if detected:
-            config.update({key: value for key, value in detected.items()
-                           if key != "gateway_ssh_port" or transport.get(key) is None})
+            config["gateway_ssh_target"] = detected["gateway_ssh_target"]
+            config["agents_file"] = detected["agents_file"]
+            if transport.get("gateway_ssh_port") is None:
+                config["gateway_ssh_port"] = detected["gateway_ssh_port"]
         elif needs_sdk or gateway == "auto":
             raise ValueError(f"No AGENTS.md gateway entry for {name}. "
                              "Supply --gateway root@<IP> or --agents-file with a matching SSH entry.")
     config = resolve_config(config, profile_set=profile_set)
+    config.pop("gateway_candidates", None)
+    if detected:
+        config["gateway_candidates"] = detected["gateway_candidates"]
     if paths:
         key = "gateway_sdk_paths" if config.get("gateway_ssh_target") else "sdk_paths"
         config[key] = paths

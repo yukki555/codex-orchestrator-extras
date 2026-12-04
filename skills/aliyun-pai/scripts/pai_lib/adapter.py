@@ -101,6 +101,7 @@ def dispatch(request, action):
     for key in ("dry_run", "server_dry_run"):
         if key in config and type(config[key]) is not bool:
             raise ValueError(f"{key} must be a boolean")
+    config.pop("gateway_candidates", None)
     target = config.get("gateway_ssh_target")
     auto = target is not None and string_value(target, "gateway_ssh_target").lower() == "auto"
     if auto or (target is None and not config.get("disable_agents_md_gateway")):
@@ -110,6 +111,7 @@ def dispatch(request, action):
             profile_set=profile_set) if profile else None
         if detected:
             config["gateway_ssh_target"] = detected["gateway_ssh_target"]
+            config["gateway_candidates"] = detected["gateway_candidates"]
             if "gateway_ssh_port" not in explicit:
                 config["gateway_ssh_port"] = detected["gateway_ssh_port"]
             rewrite_vpc_endpoints(config, explicit)

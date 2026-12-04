@@ -7,7 +7,7 @@ import subprocess
 import tempfile
 import warnings
 
-from .client import _extract_pod_count, occupied_pods, quota_unavailable
+from .client import PAIStudio, _extract_pod_count, is_missing_sdk_error, occupied_pods, quota_unavailable
 from .common import (LOG_BYTES, absolute_path, failure, integer, map_dlc_status, mount_info,
                      object_value, optional_json, read_tail, redact_secrets, request_secrets,
                      response, sanitize, string_list, string_value, text_value, under_root,
@@ -402,6 +402,16 @@ def compute_slot_occupancy(slots, active_attempts, attempts_obs, config, *,
     return gpus, warnings
 
 
+def _quota_probe_warning(method, error, config):
+    if is_missing_sdk_error(error, PAIStudio.PACKAGE):
+        return f"{method} unavailable because the PAIStudio SDK package {PAIStudio.PACKAGE} is missing."
+    if quota_unavailable(error):
+        if config.get("gateway_sdk_paths"):
+            return f"{method} unavailable. Check PAIStudio SDK availability and quota permissions on the gateway."
+        return None
+    return f"{method} failed: {error}"
+
+
 def _slot_occupancy(slots, active_attempts, attempts_obs, config, *,
                     max_concurrent_jobs, sdk=None, studio=None, dry_run=False, all_managed_job_ids=()):
     pods_per_job = integer(config.get("pod_count", 1), "pod_count", 1)
@@ -437,8 +447,9 @@ def _slot_occupancy(slots, active_attempts, attempts_obs, config, *,
                             histogram = {str(row["available_gpu"]): row["nodes"]
                                          for row in summary["node_gpu_availability"]}
                     except Exception as error:
-                        if not quota_unavailable(error):
-                            capacity_warnings.append(f"ListNodes failed: {error}")
+                        warning = _quota_probe_warning("ListNodes", error, config)
+                        if warning:
+                            capacity_warnings.append(warning)
                 if cluster_free_pods is None and hasattr(client, "list_quotas"):
                     quotas = client.list_quotas(workspace_id=config.get("workspace_id"),
                                                 quota_id=config["resource_id"], verbose=True)
@@ -448,8 +459,9 @@ def _slot_occupancy(slots, active_attempts, attempts_obs, config, *,
                             capacity_source = "quotas"
                             total_gpus, free_gpus, total_pods = _quota_capacity(quotas[0], pod_gpu)
             except Exception as error:
-                if not quota_unavailable(error):
-                    capacity_warnings.append(f"ListQuotas failed: {error}")
+                warning = _quota_probe_warning("ListQuotas", error, config)
+                if warning:
+                    capacity_warnings.append(warning)
         if cluster_free_pods is None and config.get("quota_total_pods") is not None:
             total = integer(config["quota_total_pods"], "quota_total_pods")
             capacity_source = "quota_total_pods"

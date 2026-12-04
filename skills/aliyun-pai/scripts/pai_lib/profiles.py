@@ -41,7 +41,9 @@ PROFILES = {
         "cn-hangzhou",
         pod_count=1, pod_gpu=16, pod_cpu=176, pod_memory="1600Gi", pod_shared_memory="1600Gi",
         driver="2.0.0", enable_rdma=True, priority=6, job_max_running_time_minutes=60,
-        **_gateway_defaults("Hangzhou", ["/mnt/cpfs", "/mnt/data", "/mnt/workspace"]),
+        off_limits_labels=[],
+        **_gateway_defaults(["Hangzhou-Primary", "Hangzhou-8PPU", "Hangzhou"],
+                            ["/mnt/cpfs", "/mnt/data", "/mnt/workspace"]),
     ),
     "ulanqab-a100": _regional(
         "cn-wulanchabu",
@@ -113,6 +115,8 @@ def load_profiles(profiles_file=None, start_dir=None, *, agents_file=None):
                     parents[name] = (string_value(entry["extends"], "extends"), path)
                 if "agents_md_label" in entry:
                     _agents_labels(entry["agents_md_label"])
+                if "off_limits_labels" in entry:
+                    string_list(entry["off_limits_labels"], "off_limits_labels")
                 if "gateway_python_candidates" in entry:
                     string_list(entry["gateway_python_candidates"], "gateway_python_candidates")
                 layers[name].append(entry)
@@ -248,23 +252,27 @@ def resolve_gateway_from_agents_md(profile, agents_file=None, start_dir=None, *,
     profiles, aliases = profile_set
     name = canonical_profile(profile, aliases)
     local_labels = {"hangzhou-ppu": "杭州", "ulanqab-a100": "乌兰察布", "shanghai-l20z": "上海"}
-    label = profiles.get(name, {}).get("agents_md_label")
+    settings = profiles.get(name, {})
+    label = settings.get("agents_md_label")
+    off_limits = {label.casefold() for label in settings.get("off_limits_labels", [])}
     labels = {}
     for candidate in [*(_agents_labels(label) if label is not None else []), name, local_labels.get(name)]:
-        if candidate:
-            labels.setdefault(candidate.lower(), candidate)
+        if candidate and candidate.casefold() not in off_limits:
+            labels.setdefault(candidate.casefold(), candidate)
     files = [(path, path.read_text(encoding="utf-8").splitlines())
              for path in _agents_files(agents_file, start_dir) if path.is_file()]
     invalid = None
+    candidates = []
+    seen = set()
     for label in labels.values():
-        pattern = re.compile(r"^\s*(?:[-*]\s+)?" + re.escape(label) + r"\s*[:：]\s*ssh\s+(.+)$", re.I)
+        pattern = re.compile(r"^\s*(?:[-*]\s+)?(" + re.escape(label) + r")\s*[:：]\s*ssh\s+(.+)$", re.I)
         for path, lines in files:
             for line in lines:
                 match = pattern.match(line)
                 if match is None:
                     continue
                 try:
-                    words = shlex.split(match[1], comments=True)
+                    words = shlex.split(match[2], comments=True)
                     if "-p" in words:
                         index = words.index("-p")
                         port = int(words.pop(index + 1))
@@ -280,7 +288,13 @@ def resolve_gateway_from_agents_md(profile, agents_file=None, start_dir=None, *,
                     if invalid is None:
                         invalid = ValueError(f"Invalid SSH entry for {name} in {path}: {error}")
                     continue
-                return {"gateway_ssh_target": target, "gateway_ssh_port": port, "agents_file": str(path)}
+                if (target, port) not in seen:
+                    seen.add((target, port))
+                    candidates.append({"gateway_ssh_target": target, "gateway_ssh_port": port,
+                                       "label": match[1], "agents_file": str(path)})
+    if candidates:
+        primary = {key: candidates[0][key] for key in ("gateway_ssh_target", "gateway_ssh_port", "agents_file")}
+        return {**primary, "gateway_candidates": candidates}
     if invalid is not None:
         raise invalid
     return None

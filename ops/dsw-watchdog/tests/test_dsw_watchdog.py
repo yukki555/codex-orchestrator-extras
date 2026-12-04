@@ -1,4 +1,5 @@
 import base64
+import builtins
 import hashlib
 import io
 import json
@@ -114,6 +115,77 @@ class ReconciliationTests(unittest.TestCase):
         with patch.dict(os.environ, environ), redirect_stdout(stdout), redirect_stderr(stderr):
             code = dsw.main(argv, client=self.client if client else None)
         return code, stdout.getvalue(), stderr.getvalue()
+
+    def test_discover_reads_stopped_instance_without_creating_state_directory(self):
+        config_path = self.root / "config.json"
+        state_dir = self.root / "unused-state"
+        config_path.write_text(json.dumps({
+            "state_dir": str(state_dir),
+            "instances": [{"id": INSTANCE.id, "label": INSTANCE.label}],
+        }))
+        self.client.queue_error = ApiError(403)
+        self.client.instance["UserVpc"] = {"Ip": "10.12.0.9"}
+        code, output, errors = run_cli("discover", "--config", str(config_path), "--json",
+                                       client=self.client)
+        self.assertEqual((code, errors), (0, ""))
+        result = json.loads(output)
+        host = result["hosts"][INSTANCE.label]
+        self.assertEqual((host["status"], host["ip"]), ("Stopped", "10.12.0.9"))
+        self.assertTrue(host["ssh_observation"]["live"])
+        self.assertEqual(result["errors"], [])
+        self.assertEqual(self.client.calls, [("get", INSTANCE.id)])
+        self.assertFalse(state_dir.exists())
+
+    def test_discover_publish_uses_cycle_lock_and_marks_failed_reads(self):
+        failed = dsw.Instance("dsw-unavailable", "Unavailable", enabled=False)
+        watchdog = self.make_watchdog(instances=(INSTANCE, failed))
+        endpoint_file = watchdog.store.endpoints_path
+        endpoint_file.write_text("{}")
+        previous_inode = endpoint_file.stat().st_ino
+
+        def read_instance(instance_id):
+            with self.assertRaises(dsw.LockBusy):
+                with dsw.locked(watchdog.store.cycle_lock, blocking=False):
+                    self.fail("Discovery must hold the cycle lock")
+            if instance_id == failed.id:
+                raise ApiError(403, "private provider response")
+            return {"Status": "Running", "UserVpc": {"Ip": "10.12.0.9"}}
+
+        with patch.object(self.client, "get_instance", side_effect=read_instance) as get:
+            result = watchdog.discover(publish_endpoints=True)
+        self.assertEqual([call.args for call in get.call_args_list], [(INSTANCE.id,), (failed.id,)])
+        errors = result.pop("errors")
+        self.assertEqual([item["instance_id"] for item in errors], [failed.id])
+        self.assertNotIn("private provider response", str(errors))
+        self.assertEqual(json.loads(endpoint_file.read_text()), result)
+        self.assertNotEqual(endpoint_file.stat().st_ino, previous_inode)
+        self.assertEqual(set(result), {"schema_version", "updated_at", "hosts"})
+        self.assertEqual(result["schema_version"], 1)
+        self.assertEqual(result["hosts"][INSTANCE.label], {
+            "instance_id": INSTANCE.id, "label": INSTANCE.label, "user": "root",
+            "ip": "10.12.0.9", "port": 22, "status": "Running", "oversold_type": None,
+            "updated_at": dsw.utc(self.now), "ssh_observation": {
+                "live": True, "status": "Running", "ip": "10.12.0.9",
+                "observed_at": dsw.utc(self.now),
+            },
+        })
+        self.assertEqual(result["hosts"][failed.label]["ssh_observation"], {
+            "live": False, "status": None, "ip": None, "observed_at": None,
+        })
+        self.assertEqual(self.client.calls, [])
+        self.assertFalse(watchdog.store.state_path.exists())
+        self.assertFalse(watchdog.store.status_path.exists())
+        self.assertFalse(watchdog.store.event_path.exists())
+
+    def test_discover_cli_publishes_even_when_a_read_fails_and_exits_nonzero(self):
+        self.client.get_error = ApiError(403)
+        code, output, errors = self.cli("discover", "--publish-endpoints", "--json")
+        self.assertEqual((code, errors), (1, ""))
+        result = json.loads(output)
+        self.assertEqual(len(result.pop("errors")), 1)
+        self.assertEqual(result, json.loads((self.root / "endpoints.json").read_text()))
+        self.assertFalse(result["hosts"][INSTANCE.label]["ssh_observation"]["live"])
+        self.assertEqual(self.client.calls, [("get", INSTANCE.id)])
 
     def test_smart_for_both_terminal_states_and_queue_sizes(self):
         for status in ("Stopped", "Failed"):
@@ -825,6 +897,48 @@ class SdkAdapterTests(unittest.TestCase):
             "alibabacloud_paistudio20220112.client": Options(Client=Studio),
         }
 
+    def test_sdk_paths_are_expanded_and_prepended_before_lazy_import(self):
+        config_file = self.home / "config.json"
+        config_file.write_text(json.dumps({"instances": [], "sdk_paths": [
+            "~/pydeps", "$EXTERNAL_SDK", "~/pydeps", "/already-present",
+        ]}))
+        original_import = builtins.__import__
+        import_paths = []
+
+        def check_import(name, *args, **kwargs):
+            if name.startswith("alibabacloud_"):
+                import_paths.append(tuple(sys.path[:3]))
+            return original_import(name, *args, **kwargs)
+
+        environ = {**self.environ, "EXTERNAL_SDK": "/external/pydeps"}
+        with patch.dict(os.environ, environ, clear=True), patch.dict(sys.modules, self.modules), \
+                patch.object(sys, "path", ["/already-present", *sys.path]), \
+                patch.object(builtins, "__import__", side_effect=check_import):
+            client = dsw.PaiDswClient(dsw.Config.load(config_file))
+            self.assertEqual(sys.path[0], "/already-present")
+            self.assertEqual(import_paths, [])
+            client.get_instance(INSTANCE.id)
+            client.get_instance(INSTANCE.id)
+            self.assertEqual(sys.path.count(str(self.home / "pydeps")), 1)
+        self.assertTrue(import_paths)
+        expected = (str(self.home / "pydeps"), "/external/pydeps", "/already-present")
+        self.assertTrue(all(paths == expected for paths in import_paths))
+
+    def test_sdk_paths_environment_override_and_invalid_values(self):
+        config_file = self.home / "config.json"
+        with patch.dict(os.environ, {"DSW_WATCHDOG_SDK_PATHS": "/first:/second"}):
+            config_file.write_text(json.dumps({"instances": [], "sdk_paths": ["/json"]}))
+            self.assertEqual(dsw.Config.load(config_file).sdk_paths, ("/first", "/second"))
+            for paths in (None, "/directory", [""], ["  "], [42], ["/a\0b"]):
+                with self.subTest(paths=paths):
+                    config_file.write_text(json.dumps({"instances": [], "sdk_paths": paths}))
+                    with self.assertRaisesRegex(dsw.WatchdogError, "sdk_paths"):
+                        dsw.Config.load(config_file)
+        config_file.write_text('{"instances": []}')
+        with patch.dict(os.environ, {"DSW_WATCHDOG_SDK_PATHS": "/first::/second"}):
+            with self.assertRaisesRegex(dsw.WatchdogError, "DSW_WATCHDOG_SDK_PATHS"):
+                dsw.Config.load(config_file)
+
     def test_generated_sdk_calls_runtime_proxy_bypass_and_pagination(self):
         proxies = {key: "http://corp.invalid" for key in dsw.PROXIES}
         environ = {**self.environ, **proxies}
@@ -1149,6 +1263,76 @@ class SyncAgentsTests(unittest.TestCase):
                 self.assertEqual((code, output), (1, ""))
                 self.assertIn(expected, errors)
                 self.assertNotIn(private, errors)
+
+    def test_gateway_fallback_orders_candidates_and_uses_individual_ports_and_paths(self):
+        self.agents.write_text("DSW: ssh root@10.0.0.1\n")
+        private = "private SSH output"
+        legacy = {"hosts": {"DSW": {"status": "Running", "ip": "10.0.0.2"}}}
+        non_live = {"hosts": {"DSW": {**legacy["hosts"]["DSW"],
+                                     "ssh_observation": {"live": False}}}}
+        responses = [subprocess.TimeoutExpired(private, 9),
+                     subprocess.CompletedProcess([], 0, json.dumps(non_live), ""),
+                     subprocess.CompletedProcess([], 0, json.dumps(legacy), "")]
+        with patch.object(dsw.subprocess, "run", side_effect=responses) as ssh:
+            code, output, errors = run_cli(
+                *self.args, "--gateway", "first,root@[2001:db8::1]:1025=/custom path.json",
+                "--gateway", "ops@third:1026", "--gateway", "unused", "--gateway-port", "1024",
+                "--remote-endpoints", "/default.json", "--ssh-timeout", "4")
+        self.assertEqual((code, errors), (0, ""))
+        self.assertEqual(self.agents.read_text(), "DSW: ssh root@10.0.0.2\n")
+        result = json.loads(output)
+        self.assertEqual(result["selected_gateway"], "ops@third:1026")
+        self.assertEqual([item["gateway"] for item in result["gateway_attempts"]],
+                         ["first", "root@[2001:db8::1]:1025", "ops@third:1026"])
+        self.assertIn("timed out", result["gateway_attempts"][0]["error"])
+        self.assertIn("non-live", result["gateway_attempts"][1]["error"])
+        self.assertIsNone(result["gateway_attempts"][2]["error"])
+        self.assertNotIn(private, output)
+        targets = [("1024", "first", "/default.json"),
+                   ("1025", "root@2001:db8::1", "/custom path.json"),
+                   ("1026", "ops@third", "/default.json")]
+        self.assertEqual(ssh.call_count, len(targets))
+        for call, (port, target, path) in zip(ssh.call_args_list, targets):
+            command = call.args[0]
+            self.assertEqual(command[-5:-1], ["-p", port, target, "--"])
+            self.assertEqual(shlex.split(command[-1]), ["cat", path])
+            self.assertIn("ConnectTimeout=4", command)
+            self.assertEqual(call.kwargs["timeout"], 9)
+
+    def test_all_gateways_fail_without_updating_agents_file(self):
+        original = "DSW: ssh root@10.0.0.1\n"
+        self.agents.write_text(original)
+        non_live = {"live": False, "hosts": {"DSW": {"status": "Running", "ip": "10.0.0.2"}}}
+        private = "private response that should be suppressed"
+        responses = [subprocess.CompletedProcess([], 255, "", private),
+                     subprocess.CompletedProcess([], 0, private, ""),
+                     subprocess.CompletedProcess([], 0, json.dumps(non_live), "")]
+        with patch.object(dsw.subprocess, "run", side_effect=responses) as ssh:
+            code, output, errors = run_cli(*self.args, "--gateway", "first,second,third")
+        self.assertEqual((code, ssh.call_count), (1, 3))
+        self.assertEqual(self.agents.read_text(), original)
+        result = json.loads(output)
+        self.assertIsNone(result["selected_gateway"])
+        for attempt, expected in zip(result["gateway_attempts"],
+                                     ("failed (exit 255)", "invalid endpoint JSON", "non-live")):
+            self.assertIn(expected, attempt["error"])
+        self.assertNotIn(private, output + errors)
+
+    def test_gateway_fallback_skips_invalid_target_and_path_without_calling_ssh(self):
+        self.agents.write_text("DSW: ssh root@10.0.0.1\n")
+        response = subprocess.CompletedProcess([], 0, '{"hosts": {}}', "")
+        with patch.object(dsw.subprocess, "run", return_value=response) as ssh:
+            code, output, errors = run_cli(
+                *self.args, "--gateway-port", "0", "--gateway",
+                "user@-bad,host:65536,host,host:22=,good:22=/path=real.json")
+        self.assertEqual((code, errors, ssh.call_count), (0, "", 1))
+        result = json.loads(output)
+        self.assertEqual(result["selected_gateway"], "good:22")
+        self.assertEqual([item["error"] for item in result["gateway_attempts"]], [
+            "Invalid SSH gateway", "Gateway port must be in 1..65535",
+            "Gateway port must be in 1..65535", "Invalid remote endpoints path", None,
+        ])
+        self.assertEqual(shlex.split(ssh.call_args.args[0][-1]), ["cat", "/path=real.json"])
 
 
 class SshProfileTests(unittest.TestCase):

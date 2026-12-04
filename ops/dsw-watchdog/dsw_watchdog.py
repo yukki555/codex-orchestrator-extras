@@ -25,6 +25,7 @@ from collections.abc import Mapping
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from functools import cached_property
 from pathlib import Path
 from typing import Optional
 
@@ -52,7 +53,7 @@ SECRET_ASSIGNMENT = re.compile(
 )
 ACCESS_KEY = re.compile(r"\b(?:LTAI|STS\.)[A-Za-z0-9._=-]+", re.IGNORECASE)
 SSH_USER = re.compile(r"[A-Za-z0-9_.-]+")
-SSH_GATEWAY = re.compile(r"(?:[A-Za-z0-9_.-]+@)?[A-Za-z0-9_.:-]+")
+SSH_GATEWAY = re.compile(r"[A-Za-z0-9_.-]+")
 SSH_INSTANCE_ID = re.compile(r"dsw-[a-z0-9]+")
 SSH_SLUG = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
 SSH_ALIAS_SUFFIX = re.compile(r"\.[a-z0-9][a-z0-9.-]{0,62}")
@@ -72,6 +73,20 @@ class WatchdogError(Exception):
 
 class LockBusy(WatchdogError):
     pass
+
+
+class GatewayFetchError(WatchdogError):
+    def __init__(self, attempts):
+        self.attempts = attempts
+        if len(attempts) == 1:
+            message = attempts[0]["error"]
+        else:
+            details = "\n".join(
+                f"{attempt['gateway'] or 'Invalid gateway'}: {attempt['error']}"
+                for attempt in attempts
+            )
+            message = f"All SSH gateways failed.\n{details}"
+        super().__init__(message)
 
 
 class CloudError(WatchdogError):
@@ -224,15 +239,27 @@ class Config:
     state_dir: Path = Path(DEFAULT_DIR)
     aliyun_cli_config_path: Optional[str] = None
     on_start_command: Optional[str] = None
+    sdk_paths: tuple[str, ...] = ()
 
     @classmethod
     def load(cls, path):
         data = read_json(path)
         if not isinstance(data, dict) or not isinstance(data.get("instances"), list):
             raise WatchdogError("config.json must contain an instances array")
+        sdk_paths = data.get("sdk_paths", [])
+        if not isinstance(sdk_paths, list) or any(
+                not isinstance(path, str) or not path.strip() or "\0" in path
+                for path in sdk_paths):
+            raise WatchdogError("sdk_paths must be a list of nonempty path strings")
+        env_paths = os.getenv("DSW_WATCHDOG_SDK_PATHS")
+        if env_paths:
+            sdk_paths = env_paths.split(":")
+            if any(not path.strip() or "\0" in path for path in sdk_paths):
+                raise WatchdogError("DSW_WATCHDOG_SDK_PATHS must contain nonempty paths")
         try:
             instances = tuple(Instance(**item) for item in data["instances"])
             options = {key: value for key, value in data.items() if key != "instances"}
+            options["sdk_paths"] = tuple(sdk_paths)
             if "state_dir" in options:
                 if not isinstance(options["state_dir"], str) or not options["state_dir"]:
                     raise ValueError
@@ -437,6 +464,12 @@ class PaiDswClient:
     def _connect(self):
         if self._dsw is not None:
             return
+        sdk_paths = []
+        for path in self.config.sdk_paths:
+            expanded = os.path.expanduser(os.path.expandvars(path))
+            if expanded and expanded not in sys.path and expanded not in sdk_paths:
+                sdk_paths.append(expanded)
+        sys.path[:0] = sdk_paths
         try:
             from alibabacloud_credentials import models as credential_models
             from alibabacloud_credentials.client import Client as CredentialClient
@@ -744,6 +777,21 @@ JOB_FIELDS = {
 }
 
 
+def endpoint_snapshot(instances, updated_at):
+    hosts = {
+        item["label"]: {
+            "instance_id": item["id"], "label": item["label"],
+            "user": item["ssh_user"], "ip": item["vpc_ip"],
+            "port": item["ssh_port"], "status": item["status"],
+            "oversold_type": item["oversold_type"],
+            "ssh_observation": item["ssh_observation"],
+            "updated_at": item.get("ip_updated_at") or updated_at,
+        }
+        for item in instances
+    }
+    return {"schema_version": 1, "updated_at": updated_at, "hosts": hosts}
+
+
 class Watchdog:
     def __init__(self, config, client=None, *, clock=time.time, stop=None):
         self.config = config
@@ -751,7 +799,10 @@ class Watchdog:
         self.clock = clock
         self.stop = threading.Event() if stop is None else stop
         self.redactor = self.client.redactor if isinstance(self.client, PaiDswClient) else Redactor()
-        self.store = Store(config.state_dir, self.redactor, clock)
+
+    @cached_property
+    def store(self):
+        return Store(self.config.state_dir, self.redactor, self.clock)
 
     def _queue(self):
         if self.config.parent_quota_id is None:
@@ -983,7 +1034,40 @@ class Watchdog:
             "consecutive_errors": entry.get("consecutive_errors", 0),
             "last_error": entry.get("last_error"),
             "ssh_observation": ssh_observation,
+            "ip_updated_at": observed.get("ip_updated_at"),
         }
+
+    def discover(self, *, publish_endpoints=False):
+        lock = locked(self.store.cycle_lock) if publish_endpoints else nullcontext()
+        with lock:
+            instances, errors = [], []
+            for instance in self.config.instances:
+                status = ip = oversold = observed_at = None
+                try:
+                    data = call_cloud("GetInstance", self._instance_response, instance)
+                    status = field(data, "Status")
+                    if not isinstance(status, str) or not status:
+                        status = None
+                        raise CloudError("GetInstance", "Instance response is missing Status")
+                except CloudError as exc:
+                    errors.append({"instance_id": instance.id, "label": instance.label,
+                                   "error": str(exc)})
+                else:
+                    ip = validated_ip(nested_field(data, "UserVpc", "Ip"))
+                    oversold = field(data, "OversoldType")
+                    observed_at = utc(self.clock())
+                instances.append({
+                    "id": instance.id, "label": instance.label, "ssh_user": instance.ssh_user,
+                    "ssh_port": instance.ssh_port, "vpc_ip": ip, "status": status,
+                    "oversold_type": oversold if isinstance(oversold, str) else None,
+                    "ip_updated_at": observed_at if ip is not None else None,
+                    "ssh_observation": {"live": observed_at is not None, "status": status,
+                                        "ip": ip, "observed_at": observed_at},
+                })
+            snapshot = endpoint_snapshot(instances, utc(self.clock()))
+            if publish_endpoints:
+                self.store.write_endpoints(snapshot)
+            return self.redactor.clean({**snapshot, "errors": errors})
 
     def tick(self, *, dry_run=False, daemon_pid=None):
         with locked(self.store.cycle_lock):
@@ -997,38 +1081,28 @@ class Watchdog:
                 parent = {"quota_id": self.config.parent_quota_id,
                           "enqueued_count": None, "enqueued_jobs": None}
                 self.store.event("parent_queue_error", error=str(exc))
-            instances, ssh_observations = [], {}
+            instances = []
             for instance in self.config.instances:
                 if self.stop.is_set():
                     return None
                 item = self._reconcile(state, instance, parent, queue_error, dry_run=dry_run)
-                ssh_observations[instance.id] = item.pop("ssh_observation")
                 instances.append(item)
                 self.store.save(state)
             if daemon_pid is None:
                 daemon_pid = self.store.active_pid()
             updated_at = utc(self.clock())
+            endpoints = None if dry_run else endpoint_snapshot(instances, updated_at)
+            for item in instances:
+                item.pop("ssh_observation")
+                item.pop("ip_updated_at")
             status = self.redactor.clean({
                 "updated_at": updated_at, "daemon_pid": daemon_pid,
                 "daemon_alive": daemon_pid is not None, "dry_run": dry_run,
                 "parent_quota": parent, "instances": instances,
             })
             self.store.write_status(status)
-            if not dry_run:
-                hosts = {
-                    item["label"]: {
-                        "instance_id": item["id"], "label": item["label"],
-                        "user": item["ssh_user"], "ip": item["vpc_ip"],
-                        "port": item["ssh_port"], "status": item["status"],
-                        "oversold_type": item["oversold_type"],
-                        "ssh_observation": ssh_observations[item["id"]],
-                        "updated_at": (state["instances"][item["id"]].get("ip_updated_at")
-                                       or updated_at),
-                    }
-                    for item in instances
-                }
-                self.store.write_endpoints({"schema_version": 1, "updated_at": updated_at,
-                                            "hosts": hosts})
+            if endpoints is not None:
+                self.store.write_endpoints(endpoints)
             return status
 
     def switch_guaranteed(self, instance, *, force=False):
@@ -1147,28 +1221,44 @@ def show_status(status, as_json):
         print("  ".join(value.ljust(width) for value, width in zip(row, widths)).rstrip())
 
 
-def fetch_endpoints(args):
-    profile_mode = getattr(args, "ssh_profile", None) is not None
-    object_hook = unique_json_object if profile_mode else None
-    if args.endpoints_file is not None:
-        return read_json(Path(args.endpoints_file).expanduser(), object_pairs_hook=object_hook)
-    if args.gateway.startswith("-") or not SSH_GATEWAY.fullmatch(args.gateway):
+def parse_gateway(target, default_port):
+    user, at, host = target.rpartition("@")
+    if at and (not valid_ssh_user(user) or target.startswith("-")):
         raise WatchdogError("Invalid SSH gateway")
-    if not valid_port(args.gateway_port):
+    separator, port = "", ""
+    if host.startswith("["):
+        match = re.fullmatch(r"\[([^\]]+)\](:([^:]*))?", host)
+        if match is None or ":" not in match[1] or not validated_ip(match[1]):
+            raise WatchdogError("Invalid SSH gateway")
+        host, separator, port = match[1], match[2], match[3]
+    elif host.count(":") > 1:
+        if not validated_ip(host):
+            raise WatchdogError("Invalid SSH gateway")
+    else:
+        host, separator, port = host.partition(":")
+        if host.startswith("-") or not SSH_GATEWAY.fullmatch(host):
+            raise WatchdogError("Invalid SSH gateway")
+    if separator and not re.fullmatch(r"[0-9]{1,5}", port):
         raise WatchdogError("Gateway port must be in 1..65535")
-    if type(args.ssh_timeout) is not int or not 1 <= args.ssh_timeout <= 120:
-        raise WatchdogError("SSH timeout must be in 1..120 seconds")
-    command = ["ssh", "-o", "BatchMode=yes", "-o", f"ConnectTimeout={args.ssh_timeout}"]
+    port = int(port) if separator else default_port
+    if not valid_port(port):
+        raise WatchdogError("Gateway port must be in 1..65535")
+    return user + at + host, port
+
+
+def fetch_remote_endpoints(target, port, remote_path, *, ssh_timeout, profile_mode):
+    if not remote_path.strip() or remote_path.startswith("-") or "\0" in remote_path:
+        raise WatchdogError("Invalid remote endpoints path")
+    command = ["ssh", "-o", "BatchMode=yes", "-o", f"ConnectTimeout={ssh_timeout}"]
     if profile_mode:
         command += ["-o", "StrictHostKeyChecking=yes", "-o", "CheckHostIP=no",
                     "-o", "UpdateHostKeys=no", "-o", "VerifyHostKeyDNS=no"]
     else:
         command += ["-o", "StrictHostKeyChecking=accept-new"]
-    command += ["-p", str(args.gateway_port), args.gateway, "--",
-                f"cat {shlex.quote(args.remote_endpoints)}"]
+    command += ["-p", str(port), target, "--", f"cat {shlex.quote(remote_path)}"]
     try:
         result = subprocess.run(command, capture_output=True, text=True,
-                                timeout=args.ssh_timeout + 5)
+                                timeout=ssh_timeout + 5)
     except subprocess.TimeoutExpired:
         raise WatchdogError("Endpoint fetch over SSH timed out") from None
     except OSError:
@@ -1178,9 +1268,43 @@ def fetch_endpoints(args):
     if result.returncode:
         raise WatchdogError(f"Endpoint fetch over SSH failed (exit {result.returncode})")
     try:
-        return json.loads(result.stdout, object_pairs_hook=object_hook)
+        endpoints = json.loads(result.stdout, object_pairs_hook=(
+            unique_json_object if profile_mode else None))
     except (ValueError, RecursionError):
         raise WatchdogError("SSH gateway returned invalid endpoint JSON") from None
+    hosts = endpoint_hosts(endpoints)
+    if endpoints.get("live") is False or (hosts and all(
+            isinstance(entry, dict) and isinstance(entry.get("ssh_observation"), dict)
+            and entry["ssh_observation"].get("live") is False for entry in hosts.values())):
+        raise WatchdogError("SSH gateway returned non-live endpoint JSON")
+    return endpoints
+
+
+def fetch_endpoints(args):
+    profile_mode = getattr(args, "ssh_profile", None) is not None
+    if args.endpoints_file is not None:
+        return read_json(Path(args.endpoints_file).expanduser(), object_pairs_hook=(
+            unique_json_object if profile_mode else None)), None, []
+    if type(args.ssh_timeout) is not int or not 1 <= args.ssh_timeout <= 120:
+        raise WatchdogError("SSH timeout must be in 1..120 seconds")
+    attempts = []
+    for group in args.gateway:
+        for spec in group.split(","):
+            target, separator, remote_path = spec.partition("=")
+            target = target.strip(" \t")
+            attempt = {"gateway": None, "error": None}
+            attempts.append(attempt)
+            try:
+                ssh_target, port = parse_gateway(target, args.gateway_port)
+                attempt["gateway"] = target
+                endpoints = fetch_remote_endpoints(
+                    ssh_target, port, remote_path if separator else args.remote_endpoints,
+                    ssh_timeout=args.ssh_timeout, profile_mode=profile_mode)
+            except WatchdogError as exc:
+                attempt["error"] = str(exc)
+            else:
+                return endpoints, target, attempts
+    raise GatewayFetchError(attempts)
 
 
 def endpoint_hosts(endpoints):
@@ -1526,16 +1650,20 @@ def update_agents_md(args, hosts, skipped):
 
 
 def sync_agents_md(args):
+    profile = None
     if (profile_arg := getattr(args, "ssh_profile", None)) is not None:
         if args.include_non_running:
             raise WatchdogError("--include-non-running cannot be used with --ssh-profile")
         profile_file = Path(profile_arg).expanduser()
         profile = SshProfile.load(profile_file)
-        return sync_ssh_profile(args, profile, fetch_endpoints(args), profile_file)
-    hosts, skipped = validate_hosts(fetch_endpoints(args),
-                                    include_non_running=args.include_non_running)
+    endpoints, selected, attempts = fetch_endpoints(args)
+    source = {"selected_gateway": selected, "gateway_attempts": attempts}
+    if profile is not None:
+        result = sync_ssh_profile(args, profile, endpoints, profile_file)
+        return {**result, **source}
+    hosts, skipped = validate_hosts(endpoints, include_non_running=args.include_non_running)
     with update_agents_md(args, hosts, skipped) as result:
-        return result
+        return {**result, **source}
 
 
 def arguments(argv):
@@ -1543,13 +1671,15 @@ def arguments(argv):
     parser.add_argument("--config", default=argparse.SUPPRESS, metavar="PATH")
     commands = parser.add_subparsers(dest="command", required=True)
     for command in ("once", "daemon", "status", "pause", "resume", "switch-guaranteed",
-                    "configure-onstart"):
+                    "configure-onstart", "discover"):
         sub = commands.add_parser(command)
         sub.add_argument("--config", default=argparse.SUPPRESS, metavar="PATH")
         if command in ("once", "daemon", "configure-onstart"):
             sub.add_argument("--dry-run", action="store_true")
-        if command in ("once", "status", "configure-onstart"):
+        if command in ("once", "status", "configure-onstart", "discover"):
             sub.add_argument("--json", action="store_true")
+        if command == "discover":
+            sub.add_argument("--publish-endpoints", action="store_true")
         if command in ("pause", "resume", "switch-guaranteed"):
             sub.add_argument("id_or_label")
         if command == "configure-onstart":
@@ -1561,7 +1691,8 @@ def arguments(argv):
     sync = commands.add_parser("sync-agents-md")
     source = sync.add_mutually_exclusive_group(required=True)
     source.add_argument("--endpoints-file", metavar="PATH")
-    source.add_argument("--gateway", metavar="TARGET")
+    source.add_argument("--gateway", action="append", metavar="TARGET[=PATH]",
+                        help="SSH gateway targets in order, repeatable and comma-separated")
     sync.add_argument("--gateway-port", type=int, default=22)
     sync.add_argument("--remote-endpoints", default=DEFAULT_DIR + "/endpoints.json", metavar="PATH")
     sync.add_argument("--ssh-timeout", type=int, default=15)
@@ -1610,6 +1741,17 @@ def main(argv=None, *, client=None):
             show_status(watchdog.tick(dry_run=args.dry_run), args.json)
         elif args.command == "status":
             show_status(watchdog.store.status(config), args.json)
+        elif args.command == "discover":
+            result = watchdog.discover(publish_endpoints=args.publish_endpoints)
+            if args.json:
+                print(json.dumps(result, ensure_ascii=False, indent=2))
+            else:
+                for host in result["hosts"].values():
+                    print(f"{host['label']} ({host['instance_id']})  "
+                          f"{host['status'] or '-'}  {host['ip'] or '-'}")
+                for item in result["errors"]:
+                    print(f"{item['label']}: {item['error']}", file=sys.stderr)
+            return int(bool(result["errors"]))
         elif args.command == "configure-onstart":
             instances = ((config.resolve(args.id_or_label),) if args.id_or_label is not None
                          else [instance for instance in config.instances if instance.enabled])
@@ -1635,6 +1777,13 @@ def main(argv=None, *, client=None):
                 action = "paused" if args.command == "pause" else "resumed"
             print(redactor.clean(f"{instance.label} ({instance.id})  {action}"))
         return 0
+    except GatewayFetchError as exc:
+        if args.json and len(exc.attempts) > 1:
+            print(json.dumps(redactor.clean({"selected_gateway": None,
+                                            "gateway_attempts": exc.attempts}),
+                             ensure_ascii=False, indent=2))
+        print(redactor.clean(str(exc)), file=sys.stderr)
+        return 1
     except WatchdogError as exc:
         print(redactor.clean(str(exc)), file=sys.stderr)
         return 1
