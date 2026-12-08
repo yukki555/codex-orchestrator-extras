@@ -21,7 +21,7 @@ bin/storage-audit report /data/audit/scan.csv.gz -o /data/audit/report \
 
 - `quick --tool auto` 按 `dua → gdu → dust → python` 选择。四种引擎均接受线程限制。Python 和 gdu 将目录按深度分组，显示前 N 个目录。dust 使用自身的树形输出。dua 使用单层聚合，显示末尾最大的 N 项和总计。`--interactive` 在终端使用只读分页器。
 - `walk` 写入 17 列 `pwalk --header` 兼容 CSV、`<output>.meta.json` 和默认启用的 `<output>.uid_map.json`。路径带 `.gz` 后缀或传入 `--gzip` 时启用压缩。`--no-uid-map` 可以关闭名称采集。
-- `walk --engine auto` 优先使用可验证并发上限的 pwalk。通过 installer 编译的 pwalk 默认上限为 16，特定版本也可使用原生 `--threads`。使用 `-x`、排除模式或缺少可验证上限时，walk 使用 Python walker。Python 按目录调度 worker，限制内存队列和打开的目录数，宽目录的待处理任务会溢出到临时文件。
+- `walk --engine auto` 优先使用可验证并发上限的 pwalk。通过 installer 编译的 pwalk 默认上限为 16，特定版本也可使用原生 `--threads`。若 pwalk 支持 `--one-file-system`，且当前挂载不是 `overlay`/`overlayfs`/`aufs`（这类叠加文件系统中普通文件与目录的 `st_dev` 不同），也不需要应用排除模式或跳过受阻的嵌套对象 FUSE 挂载点，walk 会将 `-x`/`--one-file-system` 转发给 pwalk。其余情况使用 Python walker。Python 按目录调度 worker，限制内存队列和打开的目录数，宽目录的待处理任务会溢出到临时文件。
 - `--exclude` 支持绝对路径、相对路径前缀和 shell 风格 glob。单组件 glob 会匹配各层文件名。`--exclude-file` 每行读取一个模式。walker 跳过符号链接指向的内容，记录最多 50 条读取错误样例和总错误数。
 - `quick --save-gdu-json /data/audit/scan.json.gz` 选用 gdu 并保存 v1 JSON。可用 `bin/storage-audit convert-gdu /data/audit/scan.json.gz -o /data/audit/scan.csv.gz` 转成 CSV，也可直接把 JSON 传给 `report`。导出中缺失的修改时间计入未知时间，含未知修改时间的目录不会进入冷目录清单。
 

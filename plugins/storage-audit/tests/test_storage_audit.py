@@ -321,6 +321,105 @@ class WalkerTests(LocalFixture):
         current.write_text("16 invalid-digest\n")
         self.assertIsNone(pwalk_plan(str(tool), 32))
 
+    def test_pwalk_plan_checks_native_one_file_system(self):
+        tool = self.work / "pwalk"
+        tool.write_text("#!/bin/sh\nexit 0\n")
+        binary = str(tool)
+        manifest = self.work / "pwalk.storage-audit-threads"
+        for stamped in (False, True):
+            if stamped:
+                manifest.write_text(f"8 {hashlib.sha256(tool.read_bytes()).hexdigest()}\n")
+            argv = [binary, "--header"]
+            if not stamped:
+                argv.extend(("--threads", "16"))
+            for flag in ("--one-file-system", "--no-one-file-system"):
+                with self.subTest(stamped=stamped, flag=flag), patch(
+                    "storage_audit.walker.subprocess.run",
+                    return_value=SimpleNamespace(stdout="--threads N", stderr=flag),
+                ) as help_run:
+                    plan = pwalk_plan(binary, 16, one_file_system=True)
+                    if flag == "--one-file-system":
+                        self.assertEqual(plan, (argv + [flag], 8 if stamped else 16))
+                    else:
+                        self.assertIsNone(plan)
+                    help_run.assert_called_once_with(
+                        [binary, "--help"], capture_output=True, text=True, errors="replace",
+                        timeout=5, shell=False,
+                    )
+
+    def test_pwalk_plan_handles_help_probe_errors(self):
+        binary = str(self.work / "pwalk")
+        for error in (OSError("cannot launch pwalk"), subprocess.TimeoutExpired([binary, "--help"], 5)):
+            with self.subTest(error=error), patch("storage_audit.walker.subprocess.run", side_effect=error):
+                self.assertIsNone(pwalk_plan(binary, 16, one_file_system=True))
+
+    def test_walk_uses_native_pwalk_one_file_system(self):
+        source = self.work / "native.csv"
+        (self.root / "a.md").touch()
+        self.cli("walk", self.root, "--engine", "python", "-o", source)
+        tool = self.work / "pwalk"
+        tool.write_text(
+            '#!/bin/sh\n'
+            'if [ "$1" = --help ]; then printf "%s\\n" --one-file-system; exit; fi\n'
+            'test "$#" = 3 && test "$1" = --header && test "$2" = --one-file-system || exit 5\n'
+            'cat "$PWALK_TEST_SOURCE"\n',
+            encoding="utf-8",
+        )
+        tool.chmod(0o755)
+        digest = hashlib.sha256(tool.read_bytes()).hexdigest()
+        (self.work / "pwalk.storage-audit-threads").write_text(f"16 {digest}\n")
+        output = self.work / "pwalk.csv"
+        cpfs = Mount("cpfs:/", str(self.root), "fuse.aliyun-alinas-efc")
+        with (
+            patch("storage_audit.cli.shutil.which", return_value=str(tool)),
+            patch.dict(os.environ, {"PWALK_TEST_SOURCE": str(source)}),
+        ):
+            code, _, stderr = self.mocked_cli(
+                [cpfs], "walk", self.root, "--one-file-system", "--threads", "16", "-o", output,
+            )
+        self.assertEqual(code, 0, stderr)
+        self.assertEqual(load_csv(source), load_csv(output))
+        meta = json.loads(Path(f"{output}.meta.json").read_text())
+        self.assertEqual((meta["engine"], meta["threads"]), ("pwalk", 16))
+
+    def test_walk_one_file_system_reports_python_fallback_reasons(self):
+        ignored = self.root / "ignored"
+        ignored.mkdir()
+        blocked = Mount("bucket", str(ignored), "fuse.ossfs2")
+        overlay = Mount("overlay", str(self.root), "overlay")
+        exclude_file = self.work / "excludes.txt"
+        exclude_file.write_text("ignored/\n")
+        tool = self.work / "pwalk"
+        output = self.work / "scan.csv"
+        for flags, mounts, help_text, reason in (
+            (("--exclude", "ignored/"), [], "--threads N --one-file-system", "排除模式"),
+            (("--exclude-file", exclude_file), [], "--threads N --one-file-system", "排除模式"),
+            ((), [blocked], "--threads N --one-file-system", "受阻的嵌套对象 FUSE 挂载点"),
+            ((), [overlay], "--threads N --one-file-system", "st_dev 可能不同"),
+            ((), [], "--threads N", "无法确认 pwalk 支持 --one-file-system"),
+            ((), [], "--one-file-system", "pwalk 的并发上限"),
+        ):
+            with self.subTest(flags=flags, mounts=mounts, help_text=help_text):
+                tool.write_text(
+                    '#!/bin/sh\n'
+                    'test "$1" = --help || exit 5\n'
+                    f"printf '%s\\n' '{help_text}'\n",
+                    encoding="utf-8",
+                )
+                tool.chmod(0o755)
+                with patch("storage_audit.cli.shutil.which", return_value=str(tool)):
+                    code, _, stderr = self.mocked_cli(
+                        mounts, "walk", self.root, "--one-file-system", "--threads", "16", "-o", output, *flags,
+                    )
+                self.assertEqual(code, 0, stderr)
+                self.assertIn(reason, stderr)
+                meta = json.loads(Path(f"{output}.meta.json").read_text())
+                self.assertEqual(meta["engine"], "python")
+                expected_paths = {str(self.root)}
+                if not (flags or any(m.blocked for m in mounts)):
+                    expected_paths.add(str(ignored))
+                self.assertEqual({row["filename"] for row in load_csv(output)[1]}, expected_paths)
+
     def test_uid_passwd_and_signed_system_ids(self):
         passwd = self.work / "passwd"
         passwd.write_text("owner:x:42:20:Private:/home/owner:/bin/sh\nnobody:*:-2:-2::/:/bin/sh\n")

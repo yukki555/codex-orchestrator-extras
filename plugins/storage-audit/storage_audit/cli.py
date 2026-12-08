@@ -171,10 +171,24 @@ def _walk(args) -> int:
         raise ValueError("找不到 pwalk，请安装 pwalk 或使用 --engine python。")
     plan = None
     if binary:
-        if not (args.one_file_system or patterns or skipped):
-            plan = pwalk_plan(binary, threads)
+        multi_dev_one_fs = (
+            args.one_file_system and mount is not None
+            and mount.fstype.casefold() in {"overlay", "overlayfs", "aufs"}
+        )
+        if not (patterns or skipped or multi_dev_one_fs):
+            plan = pwalk_plan(binary, threads, one_file_system=args.one_file_system)
         if plan is None:
-            print("改用 Python walker 以执行遍历过滤或保证并发上限。", file=sys.stderr)
+            if skipped:
+                reason = "需要在读取元数据前按路径跳过受阻的嵌套对象 FUSE 挂载点"
+            elif patterns:
+                reason = "需要应用 --exclude 或 --exclude-file 指定的排除模式"
+            elif multi_dev_one_fs:
+                reason = f"当前挂载 {mount.fstype} 中普通文件与目录的 st_dev 可能不同，pwalk --one-file-system 会遗漏文件"
+            elif args.one_file_system and pwalk_plan(binary, threads) is not None:
+                reason = "无法确认 pwalk 支持 --one-file-system"
+            else:
+                reason = f"无法确认 pwalk 的并发上限符合当前的 {threads} 线程限制"
+            print(f"{reason}，改用 Python walker。", file=sys.stderr)
     argv, actual_threads = plan or (None, threads)
     mount_info = mount.as_dict() if mount else None
     stats = ScanStats(root, "pwalk" if argv else "python", actual_threads, mount_info)

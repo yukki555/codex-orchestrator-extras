@@ -344,7 +344,9 @@ def scan_python(root: str, threads: int, emit, stats: ScanStats, *,
     stats.finish(started)
 
 
-def pwalk_plan(binary: str, requested: int) -> Optional[tuple[list[str], int]]:
+def pwalk_plan(binary: str, requested: int, *, one_file_system: bool = False) -> Optional[tuple[list[str], int]]:
+    argv = [binary, "--header"]
+    actual = None
     path = Path(binary).resolve()
     for suffix in (".storage-audit-threads", ".cpfs-audit-threads"):
         manifest = path.with_name(path.name + suffix)
@@ -353,20 +355,30 @@ def pwalk_plan(binary: str, requested: int) -> Optional[tuple[list[str], int]]:
             limit = int(cap)
             if limit > 0 and hashlib.sha256(path.read_bytes()).hexdigest() == digest:
                 if limit <= requested:
-                    return [binary, "--header"], limit
+                    actual = limit
                 break
         except (OSError, ValueError):
             continue
+    if actual is not None and not one_file_system:
+        return argv, actual
     try:
         help_result = subprocess.run(
             [binary, "--help"], capture_output=True, text=True, errors="replace",
             timeout=5, shell=False,
         )
-        if re.search(r"(?<![\w-])--threads\b", help_result.stdout + help_result.stderr):
-            return [binary, "--header", "--threads", str(requested)], requested
-    except subprocess.TimeoutExpired:
-        pass
-    return None
+    except (subprocess.TimeoutExpired, OSError):
+        return None
+    help_text = help_result.stdout + "\n" + help_result.stderr
+    if actual is None:
+        if not re.search(r"(?<![\w-])--threads\b", help_text):
+            return None
+        argv.extend(("--threads", str(requested)))
+        actual = requested
+    if one_file_system:
+        if not re.search(r"(?<![\w-])--one-file-system\b", help_text):
+            return None
+        argv.append("--one-file-system")
+    return argv, actual
 
 
 def scan_pwalk(argv: list[str], root: str, emit, stats: ScanStats) -> None:
