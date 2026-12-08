@@ -86,8 +86,10 @@ metadata, tool, system, arch, rust_arch = sys.argv[1:]
 with open(metadata, encoding="utf-8") as stream:
     assets = json.load(stream)["assets"]
 if tool == "duckdb":
-    patterns = ([f"duckdb_cli-linux-{arch}.zip"] if system == "Linux" else
-                ["duckdb_cli-osx-universal.zip", f"duckdb_cli-osx-{arch}.zip"])
+    patterns = ([f"duckdb-cli-linux-{arch}.tar.gz", f"duckdb_cli-linux-{arch}.zip",
+                 f"duckdb-cli-linux-{arch}-musl.tar.gz"] if system == "Linux" else
+                ["duckdb-cli-osx-universal.tar.gz", "duckdb_cli-osx-universal.zip",
+                 f"duckdb-cli-osx-{arch}.tar.gz", f"duckdb_cli-osx-{arch}.zip"])
     patterns = [re.escape(name) for name in patterns]
 elif tool == "gdu":
     patterns = [rf"gdu_{system.lower()}_{arch}\.t(?:gz|ar\.gz)"]

@@ -50,8 +50,15 @@ src=/mnt/cpfs/project
 dest=/mnt/oss_research/cpfs-archive/project
 bin/storage-audit archive "$src" -o "$dest" --shard-size 4G --compress gzip --dry-run
 bin/storage-audit archive "$src" -o "$dest" --shard-size 4G --compress gzip
-bin/storage-audit verify-archive "$dest" --json
+bin/storage-audit verify-archive "$dest" --json > verify.json
+bin/storage-audit record-mapping "$dest" --verify-json verify.json \
+  --dest-uri "oss://bucket/cpfs-archive/project" --index-dir /mnt/oss_data/cpfs-archive --index-dir /mnt/cpfs --json
+bin/storage-audit purge-verified "$dest" --verify-json verify.json \
+  --dest-uri "oss://bucket/cpfs-archive/project" --index-dir /mnt/oss_data/cpfs-archive --index-dir /mnt/cpfs \
+  --yes-delete-source --json
 ```
+
+`record-mapping` 在源目录旁写入 `<原目录名>.MOVED_TO_OSS.md` 存根，并在指定的 `--index-dir` 维护 `ARCHIVE_INDEX.jsonl` 与 `ARCHIVE_INDEX.md`（对 FUSE 对象挂载采用单次顺序写入加全量回读校验，对 POSIX 采用原子替换加回读校验）。`purge-verified` 仅在归档复核通过且双向映射全部落盘并回读验证成功后，才以有界并发线程清理源目录，随后将存根与索引更新为 `deleted`。
 
 `archive` 把一个 tar 数据流拆成连续分片。默认不压缩，`--compress gzip` 启用 gzip，`--compress pigz` 使用已安装的 pigz，默认 16 个线程，可用 `--pigz-threads` 调整。分片上限默认 4 GiB，`K/M/G/T` 和 `KiB/MiB/GiB/TiB` 均按 1024 换算。
 

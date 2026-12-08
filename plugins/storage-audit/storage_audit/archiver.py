@@ -289,7 +289,7 @@ def _write_metadata(manifest: dict, dest: Path, verify: bool) -> None:
 def archive_directory(
     source: Path, dest: Path, shard_size: int = DEFAULT_SHARD_SIZE, compress: str = "none",
     pigz_threads: int = 16, stage_dir: Optional[Path] = None, verify: bool = True,
-    dry_run: bool = False, force: bool = False,
+    dry_run: bool = False, force: bool = False, dest_uri: Optional[str] = None,
 ) -> dict:
     started_at = datetime.now(timezone.utc).isoformat()
     started = time.monotonic()
@@ -356,6 +356,8 @@ def archive_directory(
                 "restore_cmd": _restore_command(basename, len(shards), compress),
                 "verify_cmd": f"storage-audit verify-archive {shlex.quote(str(dest))}", "shards": shards,
             }
+            if dest_uri is not None:
+                manifest["dest_uri"] = dest_uri
             _write_metadata(manifest, dest, verify)
             return manifest
     finally:
@@ -367,17 +369,20 @@ def _require_regular(path: Path) -> None:
         raise ValueError(f"{path.name} 必须是常规文件。")
 
 
-def _load_shards(archive_dir: Path) -> list[dict]:
-    path = archive_dir / MANIFEST
+def _read_metadata(path: Path) -> bytes:
     _require_regular(path)
-    with path.open(encoding="utf-8") as stream:
-        manifest = json.load(stream)
+    return path.read_bytes()
+
+
+def _parse_manifest(data: bytes) -> dict:
+    manifest = json.loads(data.decode("utf-8"))
     if not isinstance(manifest, dict) or manifest.get("schema_version") != 1:
         raise ValueError("归档清单版本无效。")
     basename = manifest.get("archive_basename")
     shards, limit = manifest.get("shards"), manifest.get("shard_size_bytes")
     if (basename not in BASENAMES.values() or not isinstance(shards, list) or not shards
-            or type(limit) is not int or limit < 1 or manifest.get("shard_count") != len(shards)):
+            or type(limit) is not int or limit < 1
+            or type(manifest.get("shard_count")) is not int or manifest["shard_count"] != len(shards)):
         raise ValueError("归档清单的分片列表或大小无效。")
     for index, shard in enumerate(shards):
         name = f"{basename}.part-{index:04d}"
@@ -386,27 +391,23 @@ def _load_shards(archive_dir: Path) -> list[dict]:
                 or type(shard.get("bytes")) is not int or not minimum <= shard["bytes"] <= limit
                 or not isinstance(shard.get("sha256"), str) or not DIGEST.fullmatch(shard["sha256"])):
             raise ValueError(f"归档清单中的分片 {name} 无效。")
-    if manifest.get("total_archive_bytes") != sum(shard["bytes"] for shard in shards):
+    if (type(manifest.get("total_archive_bytes")) is not int
+            or manifest["total_archive_bytes"] != sum(shard["bytes"] for shard in shards)):
         raise ValueError("归档清单的分片总字节数无效。")
-    return shards
+    return manifest
 
 
-def _matching_sums(archive_dir: Path, shards: list[dict], errors: list[str]) -> set[str]:
-    path = archive_dir / SUMS
+def _matching_sums(data: bytes, shards: list[dict], errors: list[str]) -> set[str]:
     matched = set()
-    try:
-        _require_regular(path)
-        with path.open(encoding="utf-8") as stream:
-            for shard in shards:
-                name = shard["name"]
-                if stream.readline().rstrip("\r\n") == f'{shard["sha256"]}  {name}':
-                    matched.add(name)
-                else:
-                    errors.append(f"{SUMS} 中的 {name} 与 {MANIFEST} 不一致。")
-            if stream.readline():
-                errors.append(f"{SUMS} 包含额外条目。")
-    except (OSError, ValueError) as error:
-        errors.append(f"{SUMS}：{error}")
+    with io.StringIO(data.decode("utf-8"), newline=None) as stream:
+        for shard in shards:
+            name = shard["name"]
+            if stream.readline().rstrip("\n") == f'{shard["sha256"]}  {name}':
+                matched.add(name)
+            else:
+                errors.append(f"{SUMS} 中的 {name} 与 {MANIFEST} 不一致。")
+        if stream.readline():
+            errors.append(f"{SUMS} 包含额外条目。")
     return matched
 
 
@@ -415,12 +416,23 @@ def verify_archive(archive_dir: Path) -> dict:
     errors = []
     shards = []
     verified = total = 0
+    manifest_sha256 = sha256sums_sha256 = None
     try:
-        shards = _load_shards(archive_dir)
+        data = _read_metadata(archive_dir / MANIFEST)
+        manifest_sha256 = hashlib.sha256(data).hexdigest()
+        shards = _parse_manifest(data)["shards"]
     except (OSError, ValueError, RecursionError) as error:
         errors.append(f"{MANIFEST}：{error}")
+    matched = set()
+    try:
+        data = _read_metadata(archive_dir / SUMS)
+        sha256sums_sha256 = hashlib.sha256(data).hexdigest()
+        if shards:
+            matched = _matching_sums(data, shards, errors)
+    except (OSError, ValueError) as error:
+        if shards:
+            errors.append(f"{SUMS}：{error}")
     if shards:
-        matched = _matching_sums(archive_dir, shards, errors)
         for shard in shards:
             name = shard["name"]
             path = archive_dir / name
@@ -444,5 +456,5 @@ def verify_archive(archive_dir: Path) -> dict:
     return {
         "ok": not errors, "archive_dir": str(archive_dir), "shard_count": len(shards),
         "verified_shards": verified, "total_bytes": total, "elapsed_s": time.monotonic() - started,
-        "errors": errors,
+        "errors": errors, "manifest_sha256": manifest_sha256, "sha256sums_sha256": sha256sums_sha256,
     }

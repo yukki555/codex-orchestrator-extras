@@ -57,9 +57,27 @@ storage-audit archive /mnt/cpfs/cold_dir -o /mnt/oss_research/archive/cold_dir -
 storage-audit archive /mnt/cpfs/cold_dir -o /mnt/oss_research/archive/cold_dir --shard-size 4G --compress none --stage-dir /tmp
 
 # Verify independently
-storage-audit verify-archive /mnt/oss_research/archive/cold_dir --json
+storage-audit verify-archive /mnt/oss_research/archive/cold_dir --json > verify.json
+
+# Record bidirectional mapping only (keep source)
+storage-audit record-mapping /mnt/oss_research/archive/cold_dir \
+  --verify-json verify.json \
+  --dest-uri oss://bucket/archive/cold_dir \
+  --index-dir /mnt/oss_research/archive \
+  --index-dir /mnt/cpfs --json
+
+# Verify + write bidirectional mapping + purge source automatically
+storage-audit purge-verified /mnt/oss_research/archive/cold_dir \
+  --verify-json verify.json \
+  --dest-uri oss://bucket/archive/cold_dir \
+  --index-dir /mnt/oss_research/archive \
+  --index-dir /mnt/cpfs \
+  --yes-delete-source --workers 8 --json
 ```
-Options: `--shard-size` (default `4G`), `--compress none|pigz|gzip` (default `none`), `--pigz-threads` (default `16`), `--stage-dir`, `--dry-run`, `--no-verify`, `--force`, `--json`.
+Options:
+- `archive`: `--shard-size` (default `4G`), `--compress none|pigz|gzip` (default `none`), `--pigz-threads` (default `16`), `--stage-dir`, `--dest-uri`, `--index-dir` (repeatable), `--write-tombstone`, `--dry-run`, `--no-verify`, `--force`, `--json`.
+- `record-mapping`: `--dest-uri`, `--index-dir` (repeatable), `--tombstone PATH` / `--no-tombstone`, `--verify-json FILE`, `--skip-verify`, `--source-status retained|deleted`, `--json`.
+- `purge-verified`: `--yes-delete-source` (required unless `--dry-run`), `--dest-uri`, `--index-dir` (repeatable), `--tombstone PATH` / `--no-tombstone`, `--verify-json FILE`, `--workers N` (default `8`), `--dry-run`, `--json`.
 
 ## 17-Column Scan CSV Schema
 

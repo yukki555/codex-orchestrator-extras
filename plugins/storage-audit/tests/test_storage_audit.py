@@ -17,7 +17,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from storage_audit import archiver
+from storage_audit import archiver, mapping
 from storage_audit.cli import main
 from storage_audit.mount_guard import Mount, inspect_mount, parse_macos_mount, parse_proc_mounts
 from storage_audit.uid_map import capture_uid_map, load_uid_map
@@ -446,6 +446,11 @@ class ArchiveTests(LocalFixture):
         self.assertEqual(check["verified_shards"], manifest["shard_count"])
         self.assertEqual(check["total_bytes"], total)
         self.assertEqual(check["errors"], [])
+        self.assertEqual(check["manifest_sha256"],
+                         hashlib.sha256((self.dest / "MANIFEST.json").read_bytes()).hexdigest())
+        self.assertEqual(check["sha256sums_sha256"],
+                         hashlib.sha256((self.dest / "SHA256SUMS").read_bytes()).hexdigest())
+        self.assertFalse(mapping.default_tombstone_path(self.root).exists())
 
         restore = self.work / "restore"
         restore.mkdir()
@@ -632,6 +637,285 @@ class ArchiveTests(LocalFixture):
         self.assertFalse((self.dest / "MANIFEST.json").exists())
         self.assertFalse((self.dest / "SHA256SUMS").exists())
         self.assertEqual(list(self.stage.iterdir()), [])
+
+
+class MappingTests(LocalFixture):
+    def setUp(self):
+        super().setUp()
+        self.dest = self.work / "archive"
+        self.index = self.work / "index"
+        self.tombstone = mapping.default_tombstone_path(self.root)
+        self.stage = self.work / "stage"
+        self.uri = "oss://example-bucket/archive"
+        (self.root / "nested").mkdir()
+        (self.root / "nested" / "payload").write_bytes(b"archive fixture")
+        self.external = self.work / "external"
+        self.external.mkdir()
+        (self.external / "keep").write_text("outside source", encoding="utf-8")
+        (self.root / "external-link").symlink_to(self.external)
+        (self.root / "nested" / "external-link").symlink_to(self.external)
+        (self.root / "broken-link").symlink_to("missing")
+
+    def archive(self, *args):
+        process = self.cli("archive", self.root, "-o", self.dest, "--stage-dir", self.stage,
+                           "--shard-size", "64KiB", "--dest-uri", self.uri, "--json", *args)
+        return json.loads(process.stdout)
+
+    def tombstone_record(self, path=None):
+        text = (path or self.tombstone).read_text(encoding="utf-8")
+        return json.loads(text.split("```json\n", 1)[1].split("\n```", 1)[0])
+
+    def index_records(self, index=None):
+        text = ((index or self.index) / mapping.INDEX_JSONL).read_text(encoding="utf-8")
+        return [json.loads(line) for line in text.splitlines()]
+
+    def test_record_mapping_cli_and_upsert(self):
+        original = self.archive()
+        self.assertEqual(original["dest_uri"], self.uri)
+        custom = self.work / "markers" / "where.md"
+        indexes = (self.index, self.work / "other index")
+        args = ("record-mapping", self.dest, "--tombstone", custom,
+                "--index-dir", indexes[0], "--index-dir", indexes[1], "--json")
+        receipt = json.loads(self.cli(*args).stdout)
+        record = receipt["record"]
+        self.assertEqual(record["source_path"], str(self.root))
+        self.assertEqual(record["archive_dir"], str(self.dest))
+        self.assertEqual(record["dest_uri"], self.uri)
+        self.assertTrue(record["verify_ok"])
+        self.assertEqual(record["source_status"], "retained")
+        self.assertEqual(self.tombstone_record(custom), record)
+        self.assertEqual(receipt["reverse_manifest_path"], str(self.dest / "MANIFEST.json"))
+        self.assertEqual(len(receipt["index_files"]), 4)
+        for index in indexes:
+            self.assertEqual(self.index_records(index), [record])
+            summary = (index / mapping.INDEX_MD).read_text(encoding="utf-8")
+            for value in (self.uri, str(self.root), str(self.dest), "retained"):
+                self.assertIn(value, summary)
+
+        # Give the existing entry a distinct timestamp and add an unrelated archive.
+        unrelated = dict(record, archive_dir="/older/archive", archived_at="2000-01-01T00:00:00+00:00")
+        for index in indexes:
+            prior = dict(record, recorded_at="2001-01-01T00:00:00+00:00")
+            (index / mapping.INDEX_JSONL).write_text(
+                json.dumps(prior) + "\n\n" + json.dumps(unrelated) + "\n", encoding="utf-8",
+            )
+        changed = json.loads(self.cli(*args, "--source-status", "deleted", "--skip-verify",
+                                      "--dest-uri", "oss://other/archive").stdout)["record"]
+        self.assertEqual(self.tombstone_record(custom), changed)
+        self.assertFalse(changed["verify_ok"])
+        self.assertEqual(changed["source_status"], "deleted")
+        self.assertEqual(changed["dest_uri"], "oss://other/archive")
+        for index in indexes:
+            self.assertEqual(self.index_records(index), [
+                unrelated, dict(changed, recorded_at="2001-01-01T00:00:00+00:00"),
+            ])
+
+    def test_object_fuse_uses_sequential_write_and_checks_readback(self):
+        self.archive()
+        mount = Mount("ossfs2", str(self.work), "fuse.ossfs2")
+        with patch.object(mapping, "inspect_mount", return_value=mount), \
+                patch.object(mapping.os, "replace", side_effect=AssertionError("FUSE rename")):
+            receipt = mapping.record_bidirectional_mapping(self.dest, index_dirs=(self.index,))
+            mapping.record_bidirectional_mapping(self.dest, index_dirs=(self.index,), source_status="deleting")
+        self.assertTrue(receipt["ok"])
+        self.assertEqual(self.tombstone_record()["source_status"], "deleting")
+        self.assertEqual(self.index_records()[0]["source_status"], "deleting")
+        self.assertFalse((self.index / mapping.INDEX_LOCK).exists())
+        path = self.work / "bad-readback"
+        with patch.object(mapping, "inspect_mount", return_value=mount), \
+                patch.object(Path, "read_bytes", return_value=b"wrong"):
+            with self.assertRaisesRegex(RuntimeError, "回读校验失败"):
+                mapping._write_verified(path, b"right")
+        self.assertEqual(path.read_bytes(), b"right")
+
+    def test_archive_cli_records_mapping_only_when_opted_in_and_verified(self):
+        manifest = self.archive("--index-dir", self.index, "--write-tombstone")
+        self.assertEqual(manifest["dest_uri"], self.uri)
+        record = self.tombstone_record()
+        self.assertEqual(record["source_path"], manifest["source_path"])
+        self.assertEqual(self.index_records(), [record])
+        self.assertTrue(record["verify_ok"])
+        self.tombstone.unlink()
+        shutil.rmtree(self.index)
+        self.archive("--force", "--index-dir", self.index, "--no-verify", "--write-tombstone")
+        self.assertFalse(self.tombstone.exists())
+        self.assertFalse(self.index.exists())
+        self.archive("--force", "--index-dir", self.index)
+        self.assertFalse(self.tombstone.exists())
+        self.assertIsNone(self.index_records()[0]["tombstone_path"])
+
+    def test_purge_requires_authorization_and_a_forward_target(self):
+        self.archive()
+        rejected = self.cli("purge-verified", self.dest, code=1)
+        self.assertIn("--yes-delete-source", rejected.stderr)
+        rejected = self.cli("purge-verified", self.dest, "--yes-delete-source", "--no-tombstone", code=1)
+        self.assertIn("双向映射", rejected.stderr)
+        self.assertTrue(self.root.is_dir())
+        self.assertFalse(self.tombstone.exists())
+
+    def test_purge_rejects_invalid_receipts_and_tampered_shards(self):
+        manifest = self.archive()
+        receipt = archiver.verify_archive(self.dest)
+        saved = self.work / "verify.json"
+        args = ("purge-verified", self.dest, "--yes-delete-source", "--verify-json", saved)
+        for field, value in (
+            ("ok", False), ("errors", ["failure"]), ("archive_dir", str(self.work)),
+            ("shard_count", 3), ("verified_shards", 0), ("total_bytes", 0),
+            ("manifest_sha256", "0" * 64), ("sha256sums_sha256", "0" * 64),
+        ):
+            with self.subTest(field=field):
+                saved.write_text(json.dumps(dict(receipt, **{field: value})), encoding="utf-8")
+                self.cli(*args, code=1)
+                self.assertTrue(self.root.is_dir())
+                self.assertFalse(self.tombstone.exists())
+        saved.write_text(json.dumps(receipt), encoding="utf-8")
+        shard = self.dest / manifest["shards"][0]["name"]
+        original = shard.read_bytes()
+        shard.write_bytes(original + b"x")
+        self.assertIn("大小", self.cli(*args, code=1).stderr)
+        shard.write_bytes(bytes([original[0] ^ 1]) + original[1:])
+        self.cli("purge-verified", self.dest, "--yes-delete-source", code=1)
+        self.assertTrue(self.root.is_dir())
+        self.assertFalse(self.tombstone.exists())
+
+    def test_purge_rejects_mounts_and_overlapping_paths(self):
+        self.archive()
+        with patch.object(mapping.os.path, "ismount", side_effect=lambda path: path == str(self.root)):
+            with self.assertRaisesRegex(ValueError, "挂载点"):
+                mapping.purge_verified_source(self.dest, yes_delete_source=True)
+        with patch.object(mapping, "read_mounts", return_value=[
+            Mount("mount", str(self.root / "nested"), "ext4"),
+        ]):
+            with self.assertRaisesRegex(ValueError, "挂载点"):
+                mapping.purge_verified_source(self.dest, yes_delete_source=True)
+        for path in (self.root / "index", self.root):
+            with self.subTest(path=path):
+                with self.assertRaisesRegex(ValueError, "重叠"):
+                    mapping.purge_verified_source(self.dest, yes_delete_source=True, index_dirs=(path,))
+        ancestor_preview = mapping.purge_verified_source(self.dest, yes_delete_source=True,
+                                                         index_dirs=(self.work,), dry_run=True)
+        self.assertTrue(ancestor_preview["dry_run"])
+        with self.assertRaisesRegex(ValueError, "存根路径"):
+            mapping.record_bidirectional_mapping(self.dest, tombstone_path=self.root / "marker.md")
+        with self.assertRaisesRegex(ValueError, "存根路径"):
+            mapping.purge_verified_source(self.dest, yes_delete_source=True,
+                                          tombstone_path=self.dest / "MANIFEST.json")
+        inside = self.root / "archive"
+        self.dest.rename(inside)
+        with self.assertRaisesRegex(ValueError, "重叠"):
+            mapping.purge_verified_source(inside, yes_delete_source=True)
+        self.assertFalse(self.tombstone.exists())
+        self.assertTrue(self.root.is_dir())
+
+    def test_purge_dry_run_does_not_write_or_delete(self):
+        self.archive()
+        args = ("purge-verified", self.dest, "--index-dir", self.index, "--dry-run", "--json")
+        preview = json.loads(self.cli(*args).stdout)
+        self.assertTrue(preview["dry_run"])
+        self.assertTrue(preview["verify_ok"])
+        self.assertEqual(preview["would_delete"], str(self.root))
+        self.assertEqual(preview["tombstone_path"], str(self.tombstone))
+        self.assertEqual(preview["index_dirs"], [str(self.index)])
+        self.assertTrue(self.root.is_dir())
+        self.assertFalse(self.tombstone.exists())
+        self.assertFalse(self.index.exists())
+
+    def test_purge_rejects_symlink_at_manifest_source_path(self):
+        self.archive()
+        relocated = self.work / "relocated"
+        self.root.rename(relocated)
+        self.root.symlink_to(relocated)
+        with self.assertRaisesRegex(ValueError, "符号链接"):
+            mapping.purge_verified_source(self.dest, yes_delete_source=True)
+        self.assertTrue(self.root.is_symlink())
+        self.assertTrue((relocated / "nested" / "payload").is_file())
+        self.assertFalse(self.tombstone.exists())
+
+    def test_purge_stops_if_mapping_write_fails(self):
+        self.archive()
+        write_verified = mapping._write_verified
+
+        def fail_index_summary(path, data):
+            if path.name == mapping.INDEX_MD:
+                raise RuntimeError("readback failed")
+            write_verified(path, data)
+
+        with patch.object(mapping, "_write_verified", side_effect=fail_index_summary), \
+                patch.object(mapping, "_remove_child") as remove:
+            with self.assertRaisesRegex(RuntimeError, "readback failed"):
+                mapping.purge_verified_source(self.dest, yes_delete_source=True, index_dirs=(self.index,))
+            remove.assert_not_called()
+        self.assertTrue(self.root.is_dir())
+        self.assertFalse((self.index / mapping.INDEX_LOCK).exists())
+
+    def test_purge_live_checks_mapping_before_removing_children(self):
+        self.archive()
+        other = self.work / "second index"
+        indexes = (self.index, other)
+        remove = mapping._remove_child
+
+        def check_before_remove(path):
+            self.assertEqual(self.tombstone_record()["source_status"], "deleting")
+            for index in indexes:
+                self.assertEqual(self.index_records(index)[0]["source_status"], "deleting")
+                self.assertIn("deleting", (index / mapping.INDEX_MD).read_text(encoding="utf-8"))
+            remove(path)
+
+        with patch.object(mapping, "_remove_child", side_effect=check_before_remove) as removed:
+            receipt = mapping.purge_verified_source(self.dest, yes_delete_source=True, index_dirs=indexes)
+            self.assertEqual(removed.call_count, 3)
+        self.assertEqual(self.tombstone_record()["source_status"], "deleted")
+        self.assertEqual(self.tombstone_record()["source_deleted_at"], receipt["source_deleted_at"])
+        self.check_deleted(receipt, indexes)
+
+    def check_deleted(self, receipt, indexes):
+        self.assertTrue(receipt["ok"])
+        self.assertTrue(receipt["deleted"])
+        self.assertEqual(receipt["dest_uri"], self.uri)
+        self.assertFalse(self.root.exists())
+        self.assertEqual((self.external / "keep").read_text(encoding="utf-8"), "outside source")
+        for index in indexes:
+            record, = self.index_records(index)
+            self.assertEqual(record["source_status"], "deleted")
+            self.assertEqual(record["source_deleted_at"], receipt["source_deleted_at"])
+            self.assertEqual(record["manifest_sha256"], receipt["manifest_sha256"])
+            summary = (index / mapping.INDEX_MD).read_text(encoding="utf-8")
+            self.assertIn("deleted", summary)
+            self.assertIn(receipt["source_deleted_at"], summary)
+
+    def test_purge_receipt_fast_path_through_cli(self):
+        self.archive()
+        saved = self.work / "verify.json"
+        saved.write_text(self.cli("verify-archive", self.dest, "--json").stdout, encoding="utf-8")
+        args = list(map(str, ("purge-verified", self.dest, "--yes-delete-source", "--no-tombstone",
+                              "--index-dir", self.index, "--verify-json", saved, "--workers", 2, "--json")))
+        out = io.StringIO()
+        with patch.object(mapping, "verify_archive", side_effect=AssertionError("unexpected live verify")), \
+                redirect_stdout(out):
+            self.assertEqual(main(args), 0)
+        self.assertFalse(self.tombstone.exists())
+        self.check_deleted(json.loads(out.getvalue()), (self.index,))
+
+    def test_receipt_without_hashes_and_hashes_for_unreadable_metadata(self):
+        self.archive()
+        receipt = archiver.verify_archive(self.dest)
+        del receipt["manifest_sha256"], receipt["sha256sums_sha256"]
+        saved = self.work / "legacy.json"
+        saved.write_text(json.dumps(receipt), encoding="utf-8")
+        self.assertEqual(mapping.validate_archive_receipt(self.dest, saved)["verify_receipt"], receipt)
+        (self.dest / "SHA256SUMS").unlink()
+        check = archiver.verify_archive(self.dest)
+        self.assertFalse(check["ok"])
+        self.assertIsNotNone(check["manifest_sha256"])
+        self.assertIsNone(check["sha256sums_sha256"])
+
+    def test_purge_with_receipt_stored_in_source_directory(self):
+        self.archive()
+        saved = self.root / "verify.json"
+        saved.write_text(json.dumps(archiver.verify_archive(self.dest)), encoding="utf-8")
+        receipt = mapping.purge_verified_source(self.dest, yes_delete_source=True, verify_json=saved)
+        self.assertEqual(self.tombstone_record()["source_deleted_at"], receipt["source_deleted_at"])
+        self.check_deleted(receipt, ())
 
 
 class DuckDBTests(LocalFixture):
@@ -861,7 +1145,7 @@ class CommandTests(LocalFixture):
         for entry in (ENTRY, LEGACY_ENTRY):
             with self.subTest(entry=entry):
                 self.assertEqual(entry.stat().st_mode & 0o777, 0o755)
-                self.assertEqual(self.cli("--version", entry=entry).stdout.strip(), "storage-audit 0.2.0")
+                self.assertEqual(self.cli("--version", entry=entry).stdout.strip(), "storage-audit 0.3.0")
         options = ("check", "--path", self.root, "--json")
         self.assertEqual(json.loads(self.cli(*options, entry=LEGACY_ENTRY).stdout),
                          json.loads(self.cli(*options).stdout))

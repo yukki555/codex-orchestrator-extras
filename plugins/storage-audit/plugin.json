@@ -1,7 +1,7 @@
 {
   "name": "storage-audit",
   "displayName": "Storage Audit",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Large-scale POSIX and shared-storage auditing, DuckDB capacity analytics, object-storage inventory reporting, and FUSE-safe streaming shard archiving with SHA-256 verification.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [

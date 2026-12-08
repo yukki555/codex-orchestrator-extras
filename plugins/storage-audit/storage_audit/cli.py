@@ -21,6 +21,7 @@ from .archiver import DEFAULT_SHARD_SIZE, archive_directory, parse_size, verify_
 from .duckdb_report import inventory_report, posix_report
 from .formatters import format_bytes
 from .gdu_parser import convert_gdu, read_export
+from .mapping import purge_verified_source, record_bidirectional_mapping
 from .walker import (
     ScanStats, atomic_path, ensure_external_output, external_temp_dir, is_gzip,
     pwalk_plan, scan_python, utf8, walk_to_csv,
@@ -384,8 +385,13 @@ def _shard_size(value: str) -> int:
 def _archive(args) -> int:
     result = archive_directory(
         args.source, args.output, args.shard_size, args.compress, args.pigz_threads,
-        args.stage_dir, not args.no_verify, args.dry_run, args.force,
+        args.stage_dir, not args.no_verify, args.dry_run, args.force, dest_uri=args.dest_uri,
     )
+    if not args.dry_run and not args.no_verify and (args.index_dir or args.write_tombstone):
+        record_bidirectional_mapping(
+            args.output, dest_uri=args.dest_uri, write_tombstone=args.write_tombstone,
+            index_dirs=tuple(args.index_dir),
+        )
     if args.json:
         print(json.dumps(result, ensure_ascii=True, indent=2))
     elif args.dry_run:
@@ -414,6 +420,57 @@ def _verify_archive(args) -> int:
         for error in result["errors"]:
             print(error, file=sys.stderr)
     return 0 if result["ok"] else 1
+
+
+def _mapping_options(args) -> dict:
+    return dict(dest_uri=args.dest_uri, tombstone_path=args.tombstone,
+                write_tombstone=not args.no_tombstone, index_dirs=tuple(args.index_dir),
+                verify_json=args.verify_json)
+
+
+def _record_mapping(args) -> int:
+    result = record_bidirectional_mapping(
+        args.path, **_mapping_options(args), require_verify=not args.skip_verify,
+        source_status=args.source_status,
+    )
+    if args.json:
+        print(json.dumps(result, ensure_ascii=True, indent=2))
+    else:
+        print(f"已记录 {result['record']['source_path']} 与 {result['record']['archive_dir']} 的映射。")
+        for path in (result["tombstone_path"], *result["index_files"]):
+            if path:
+                print(path)
+    return 0
+
+
+def _purge_verified(args) -> int:
+    result = purge_verified_source(
+        args.path, **_mapping_options(args), yes_delete_source=args.yes_delete_source,
+        workers=args.workers, dry_run=args.dry_run,
+    )
+    if args.json:
+        print(json.dumps(result, ensure_ascii=True, indent=2))
+    elif args.dry_run:
+        print(f"归档已验证。计划删除源目录 {result['would_delete']}。")
+    else:
+        print(f"已删除源目录 {result['source_path']}，并更新与 {result['archive_dir']} 的映射。")
+    return 0
+
+
+def _index_options(parser):
+    parser.add_argument("--dest-uri", metavar="URI", help="归档的对象存储 URI")
+    parser.add_argument("--index-dir", type=_path, action="append", default=[], metavar="DIR",
+                        help="中央索引目录，可重复指定")
+
+
+def _mapping_arguments(parser):
+    parser.add_argument("path", type=_path, metavar="ARCHIVE_DIR", help="归档目录")
+    _index_options(parser)
+    tombstone = parser.add_mutually_exclusive_group()
+    tombstone.add_argument("--tombstone", type=_path, metavar="PATH", help="指定映射存根文件")
+    tombstone.add_argument("--no-tombstone", action="store_true", help="禁用映射存根")
+    parser.add_argument("--verify-json", type=_path, metavar="FILE", help="verify-archive 的 JSON 校验凭据")
+    parser.add_argument("--json", action="store_true", help="输出 JSON")
 
 
 def _output(parser):
@@ -509,6 +566,8 @@ def build_parser() -> argparse.ArgumentParser:
     archive.add_argument("--dry-run", action="store_true", help="检查路径、空间和目标读写")
     archive.add_argument("--no-verify", action="store_true", help="跳过写入后的回读校验")
     archive.add_argument("--force", action="store_true", help="清除已有归档分片和清单后重新写入")
+    _index_options(archive)
+    archive.add_argument("--write-tombstone", action="store_true", help="在源目录旁写入映射存根")
     archive.add_argument("--json", action="store_true", help="输出 JSON")
     archive.set_defaults(handler=_archive)
 
@@ -516,6 +575,19 @@ def build_parser() -> argparse.ArgumentParser:
     verify.add_argument("path", type=_path, metavar="ARCHIVE_DIR", help="归档目录")
     verify.add_argument("--json", action="store_true", help="输出 JSON")
     verify.set_defaults(handler=_verify_archive)
+
+    record = commands.add_parser("record-mapping", help="记录源目录与归档之间的双向映射")
+    _mapping_arguments(record)
+    record.add_argument("--skip-verify", action="store_true", help="仅检查归档元数据和分片大小")
+    record.add_argument("--source-status", choices=("retained", "deleted"), default="retained")
+    record.set_defaults(handler=_record_mapping)
+
+    purge = commands.add_parser("purge-verified", help="校验归档并确认双向映射后删除源目录")
+    _mapping_arguments(purge)
+    purge.add_argument("--yes-delete-source", action="store_true", help="明确确认删除源目录")
+    purge.add_argument("--workers", type=_positive, default=8, metavar="N", help="删除线程数，默认 8")
+    purge.add_argument("--dry-run", action="store_true", help="验证并预览待删除路径")
+    purge.set_defaults(handler=_purge_verified)
     return parser
 
 

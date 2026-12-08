@@ -27,6 +27,8 @@ Plugin root: two directories above this file (`bin/storage-audit`, `scripts/inst
 | Object-storage Inventory report | `storage-audit inventory-report <INV.csv.gz> -o <OUT_DIR>` | Alias: `oss-report`; supports `--has-header`, `--columns`, `--url-decode` |
 | Cold-data FUSE-safe archiving | `storage-audit archive <SRC> -o <DEST> --shard-size 4G --compress none\|pigz` | Stages in local `/tmp`, sequential single-write, SHA-256 readback, deletes stage |
 | Independent archive integrity check | `storage-audit verify-archive <ARCHIVE_DIR> --json` | Re-hashes every shard against `MANIFEST.json` and `SHA256SUMS` |
+| Record bidirectional mapping | `storage-audit record-mapping <ARCHIVE_DIR> --dest-uri <URI> --index-dir <DIR>` | Writes source-side `.MOVED_TO_OSS.md` tombstone + `ARCHIVE_INDEX.{jsonl,md}` with readback verify |
+| Verified auto-purge of source | `storage-audit purge-verified <ARCHIVE_DIR> --yes-delete-source --index-dir <DIR>` | Deletes source ONLY after verify `ok: true` AND bidirectional mapping readback pass |
 
 ## Non-Negotiable Safety Guardrails
 
@@ -34,7 +36,7 @@ Plugin root: two directories above this file (`bin/storage-audit`, `scripts/inst
 2. **Cap concurrency on shared/network storage** (`cpfs`, `fuse.aliyun-alinas-efc`, `lustre`, `gpfs`, `nfs`, `ceph`, `eflo`). Default to `--threads 16` (hard-capped at `32`) and run under `nice -n 10` (plus `ionice -c 3` if supported).
 3. **Never write scan artifacts or staging shards inside the scanned tree or onto object-FUSE temp paths.** Keep scan CSVs and archive staging dirs on fast local disk (e.g. `/tmp`) with ample free space (at least `2x` shard size for archiving; ~250 B/file for uncompressed scan CSV).
 4. **Never write random-seek files, symlinks, or millions of tiny files directly onto `ossfs2` / `s3fs`.** Always stream-pack through `storage-audit archive` into sequential multi-GiB shards.
-5. **Strictly read-only on source directories.** Never delete any source file or directory unless the user explicitly authorizes deletion AND `storage-audit verify-archive <DEST> --json` returns `"ok": true`.
+5. **Strictly read-only until verified AND bidirectionally mapped.** Never delete any source directory unless `verify-archive` passes (`"ok": true`) AND bidirectional mapping records (reverse `MANIFEST.json` + forward `.MOVED_TO_OSS.md` tombstone and/or `ARCHIVE_INDEX.{jsonl,md}`) are written and readback-verified. Always execute verified deletion through `storage-audit purge-verified --yes-delete-source` (never raw `rm -rf`).
 
 ## Standard Workflows
 
@@ -50,7 +52,7 @@ Plugin root: two directories above this file (`bin/storage-audit`, `scripts/inst
    - Use `--compress none --shard-size 4G` for already-compressed or binary ML/media trees (`.pt`, `.mp4`, `.npy`, `.safetensors`, `.parquet`).
    - Use `--compress pigz --pigz-threads 16 --shard-size 4G` for text, JSON, logs, source trees, or millions of tiny metadata files.
 2. **Execute**: Run detached (`nohup nice -n 10`) for multi-hour multi-TiB archives. Each shard is staged locally, written sequentially once to `<DEST>`, verified via SHA-256 readback, and immediately unlinked from local staging before the next shard begins.
-3. **Verify**: Run `storage-audit verify-archive <DEST> --json` and confirm `"ok": true` before reporting completion or discussing optional source cleanup.
+3. **Verify, Map, and Purge**: Run `storage-audit verify-archive <DEST> --json > verify.json` and confirm `"ok": true`. Then run `storage-audit record-mapping` (to retain source with bidirectional mapping) or `storage-audit purge-verified <DEST> --verify-json verify.json --dest-uri <URI> --index-dir <OSS_INDEX_DIR> --index-dir <SRC_INDEX_DIR> --yes-delete-source --json` (which verifies the receipt, writes and readback-verifies the `.MOVED_TO_OSS.md` tombstone + central `ARCHIVE_INDEX.{jsonl,md}` ledgers, removes the source tree in bounded parallel workers, and marks the records `deleted`).
 
 ## Reference Manuals
 

@@ -22,7 +22,7 @@ from .jobs import (RESOURCE_FIELDS, SETTINGS, apply_from_job_template, reconcile
                    submission_payload, submit)
 from .probe import pod_priority, select_diagnostic_pods, summarize_node_capacity
 from .ops import (cluster_snapshot, expand_statuses, export_job_template as _template, list_jobs,
-                  parse_env_pairs, parse_since,
+                  parse_env_pairs, parse_since, quota_queue_status,
                   summarize_job, summarize_pods, summarize_quota_row, template_to_job_request, triage_job)
 from .profiles import canonical_profile, load_profiles, resolve_config, resolve_gateway_from_agents_md
 
@@ -38,6 +38,17 @@ def _nonnegative(value):
     number = int(value)
     if number < 0:
         raise argparse.ArgumentTypeError("expected a non-negative integer")
+    return number
+
+
+def _priority(value):
+    message = "expected an integer from 1 to 9"
+    try:
+        number = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError(message) from None
+    if not 1 <= number <= 9:
+        raise argparse.ArgumentTypeError(message)
     return number
 
 
@@ -104,18 +115,24 @@ def parser():
     dsw.add_argument("--instance-id")
     dsw.add_argument("--status")
     jobs = subcommand("jobs", "List DLC jobs")
-    jobs.add_argument("--status", default="All", help="All, Active, or comma-separated DLC statuses")
-    jobs.add_argument("--show-own", action="store_true")
+    jobs.add_argument("--status", default="All", help="All, Active (all queuing/running states), or comma-separated DLC statuses")
+    jobs.add_argument("--show-own", action="store_true", help="Restrict to jobs owned by the caller (default shows workspace jobs)")
     jobs.add_argument("--limit", type=_nonnegative)
     jobs.add_argument("--name")
-    jobs.add_argument("--user")
+    jobs.add_argument("--user", help="Case-insensitive substring match on Username or UserId")
     jobs.add_argument("--gpu-min", type=_nonnegative)
-    jobs.add_argument("--since")
+    jobs.add_argument("--since", help="Relative duration (e.g. 24h, 30m, 7d) or ISO-8601 timestamp (e.g. 2026-12-08T00:00:00+08:00)")
     jobs.add_argument("--full", action="store_true")
     inspect = subcommand("inspect", "Show detailed DLC job information")
     _job_id_arguments(inspect)
     inspect.add_argument("--export-template", action="store_true")
     inspect.add_argument("--full", action="store_true")
+    update = subcommand("update", "Update an existing DLC job (verifies changes via post-update GetJob)")
+    _job_id_arguments(update)
+    update.add_argument("--priority", type=_priority, help="Job priority integer from 1 to 9")
+    update.add_argument("--accessibility", type=str.upper, choices=("PUBLIC", "PRIVATE"), help="PUBLIC or PRIVATE")
+    update.add_argument("--description", help="Job description text (pass empty string to clear)")
+    update.add_argument("--full", action="store_true")
     events = subcommand("events", "Read DLC job and optional pod events")
     _job_id_arguments(events)
     events.add_argument("--pod")
@@ -297,14 +314,22 @@ def _quota(config, paths, *, active_pods=_PROBE_OCCUPANCY):
             if not quota_unavailable(error):
                 warning = " | ".join(filter(None, (warning, f"ListNodes failed: {error}")))
     pods = active_pods
+    queue_fields = {}
     if pods is _PROBE_OCCUPANCY:
         dlc = DLC(config, paths)
         secrets.extend(dlc.secrets)
         pods = occupied_pods(dlc)
+        if config.get("enable_queue_probe", True):
+            try:
+                queue = quota_queue_status(dlc, config, quotas, node_fields.get("node_summary", {}))
+                if queue["queued_jobs_total"]:
+                    queue_fields["queue_status"] = queue
+            except Exception as error:
+                warning = " | ".join(filter(None, (warning, f"ListJobs quota queue probe failed: {error}")))
     if pods is None:
         warning = " | ".join(filter(None, (warning, "Active DLC job pod count is unknown")))
     return redact_response(response(quotas=quotas, quota_summary=[summarize_quota_row(row) for row in quotas],
-                                    occupied_pods=pods, warning=warning, **node_fields), secrets)
+                                    occupied_pods=pods, warning=warning, **node_fields, **queue_fields), secrets)
 
 
 def _dlc_command(sdk, command, options):
@@ -319,6 +344,28 @@ def _dlc_command(sdk, command, options):
     if command == "stop":
         sdk.stop(job_id)
         return response(job_id=job_id)
+    if command == "update":
+        updates = {key: options[key] for key in ("priority", "accessibility", "description")
+                   if options.get(key) is not None}
+        body = sdk.update(job_id, **updates)
+        updated = {key.capitalize(): value for key, value in updates.items()}
+        request_id = body.get("RequestId") if isinstance(body, dict) else None
+        result = response(job_id=job_id, request_id=request_id, updated=updated)
+        warnings = []
+        try:
+            job = sdk.get(job_id, need_detail=True)
+            summary = summarize_job(job)
+        except Exception as error:
+            warnings.append("UpdateJob succeeded but post-update GetJob verification failed. "
+                            f"{redact_secrets(str(error))}")
+        else:
+            result.update(summary=summary, job=job)
+            for field, value in updated.items():
+                if job.get(field) != value:
+                    warnings.append(f"UpdateJob succeeded but post-update GetJob returned a different value for {field}.")
+        if warnings:
+            result["warnings"] = warnings
+        return result
     if command == "reconcile":
         return reconcile(options["display_name"], options["intent_file"], sdk)
     if command == "inspect":
@@ -442,9 +489,9 @@ def _read_json(path):
                                    parse_constant=reject_json_constant), "JSON file")
 
 
-_SDK_COMMANDS = frozenset({"quota", "dsw", "jobs", "inspect", "events", "logs", "triage",
+_SDK_COMMANDS = frozenset({"quota", "dsw", "jobs", "inspect", "update", "events", "logs", "triage",
                            "wait", "stop", "reconcile", "plan", "submit", "overview"})
-_JOB_ID_COMMANDS = frozenset({"inspect", "events", "logs", "stop", "wait", "triage"})
+_JOB_ID_COMMANDS = frozenset({"inspect", "update", "events", "logs", "stop", "wait", "triage"})
 _RPC_TIMEOUT = 30.0
 
 
@@ -586,6 +633,8 @@ def _load_and_execute(args):
     timeout = options.pop("timeout")
     if command in _JOB_ID_COMMANDS:
         options["job_id"] = _resolve_job_id(options)
+    if command == "update" and all(options[key] is None for key in ("priority", "accessibility", "description")):
+        raise ValueError("At least one update option (--priority, --accessibility, --description) is required.")
     if command == "jobs":
         expand_statuses(options["status"])
         if options.get("since"):
@@ -618,7 +667,7 @@ def _load_and_execute(args):
     return run_safely([config, options], operation)
 
 
-_JOB_COLUMNS = ("JobId", "Status", "DisplayName", "Pods", "GPU", "User", "Created", "ReasonCode")
+_JOB_COLUMNS = ("JobId", "Status", "Priority", "DisplayName", "Pods", "GPU", "User", "Created", "ReasonCode")
 
 
 def _table_rows(label, rows, columns=None):
@@ -705,6 +754,8 @@ def _table(result, command=None, full=False):
             dropped.add("job_id")
     if command == "inspect" and full:
         dropped.update(("summary", "job_file"))
+    if command == "update" and not full:
+        dropped.add("job")
     if command == "inspect" and not full and "job" in result:
         job = result["job"]
         dropped.update(("job", "summary", "job_file"))
@@ -733,6 +784,8 @@ def _table(result, command=None, full=False):
             lines.extend(_event_lines(label.replace("_", " "), value))
         elif label in ("job_summary", "summary") and isinstance(value, dict):
             lines.extend(_kv_lines(value))
+        elif label == "queue_status":
+            lines.extend(["", "queue status", *_kv_lines(value)])
         elif label == "diagnostics":
             lines.extend(["", "diagnostics", _table(value, "triage")])
         elif isinstance(value, list) and value and all(isinstance(row, dict) for row in value):

@@ -515,6 +515,8 @@ sys.exit(2)
         path = self.directory / "endings.txt"
         path.write_bytes(b"one\r\ntwo\rthree\nfour")
         self.assertEqual(self.invoke("slice", path, ":2").splitlines()[:-1], ["1: one", "2: two"])
+        self.assertEqual(self.invoke("slice", path, "2-3").splitlines()[:-1], ["2: two", "3: three"])
+        self.assertEqual(self.invoke("slice", path, "--lines", "1-2").splitlines()[:-1], ["1: one", "2: two"])
         output = self.invoke("slice", path, "--lines", "3:")
         self.assertEqual(output.splitlines()[:-1], ["3: three", "4: four"])
         self.assertIn("total_lines=4", output)

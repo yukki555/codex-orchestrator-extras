@@ -59,8 +59,12 @@ cat /mnt/oss_research/archive/my_dir/archive.tar.part* | tar -xf - -C /restore/t
 cat /mnt/oss_research/archive/my_dir/archive.tar.gz.part* | tar -xzf - -C /restore/target
 ```
 
-## 6. Post-Archive Source Cleanup Safety
+## 6. Bidirectional Mapping and Post-Archive Source Cleanup
 
-- Never delete source files automatically.
-- Require BOTH explicit user confirmation AND a passing `storage-audit verify-archive <ARCHIVE_DIR> --json` (`"ok": true`) receipt.
-- For cold directories containing millions of tiny files (e.g. `10M+` small JSON/caption files), single-threaded `rm -rf` can take hours or stall metadata servers. Prefer parallel deletion with bounded concurrency (e.g., `find <DIR> -mindepth 1 -maxdepth 2 -print0 | xargs -0 -P 8 rm -rf` or site-approved parallel purge utilities) under `nice -n 10`.
+- Always maintain bidirectional path records between source storage and object-storage archives:
+  - **Reverse (OSS -> Source)**: `<ARCHIVE_DIR>/MANIFEST.json` records `source_path`, shard list, and `restore_cmd`.
+  - **Forward (Source -> OSS)**: `<source_parent>/<source_name>.MOVED_TO_OSS.md` tombstone stub + central `ARCHIVE_INDEX.jsonl` and `ARCHIVE_INDEX.md` ledgers (stored in both the OSS archive root and the source volume root).
+  - Writes targeting `ossfs2` / `s3fs` automatically use single sequential write + full SHA-256 readback (never `os.replace`); POSIX targets use atomic rename + readback.
+- Use `storage-audit purge-verified <ARCHIVE_DIR> --yes-delete-source --index-dir ...` for verified source cleanup:
+  - Enforces hard gates: valid `verify-archive` (`"ok": true`), live manifest/SHA256SUMS/shard-size consistency, non-mountpoint/non-symlink/non-overlapping source path, and readback-verified bidirectional mapping written BEFORE any deletion begins.
+  - Deletes top-level subtrees with bounded parallel workers (`--workers 8` default), avoiding single-threaded `rm -rf` stalls on multi-million-file trees, then updates the tombstone and all `ARCHIVE_INDEX.{jsonl,md}` ledgers to `source_status: "deleted"` with timestamp.

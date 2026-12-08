@@ -25,9 +25,9 @@ Use `ag-peek` from PATH or the plugin's `bin/ag-peek`.
 ## Limits and recovery
 
 - Quote paths. For a leading dash, use `--` or prefix the path with `./`.
-- Output caps include headers and footers: 160 lines, 240 Unicode characters per line, and 9,000 UTF-8 bytes. Batch outlines or run independent previews in parallel. Never chain with `&&`.
+- Caps (incl. headers/footers): 160 lines, 240 chars/line, 9,000 UTF-8 bytes. Batch outlines; run independent previews separately (`cd <dir> &&` setup is ok).
 - Search shows all matches if they fit, or a bounded sample and per-file counts. Summaries report `counts=complete|partial`. `partial_errors=true` flags a backend error with matches.
 - Ranked outlines show selected tags in source order. `omitted_high_priority=no` confirms all captured Tier 0–2 declarations fit. `yes` means some were dropped. `unknown` means capture hit a limit. Re-scan for top-level declarations on `yes` or `unknown`. Use `symbol`, `slice`, or search for omitted lower-priority symbols.
-- JSON `--values` opts in to scalar literals up to 64 ASCII bytes. Omit it on potentially sensitive files. Use bounded `read_file` for exact code or tiny config values.
+- JSON `--values` shows scalar literals (`<=64` ASCII bytes); omit on sensitive files. Use bounded `read_file` for exact lines/edits (no shell quoting or 240-char cap).
 - `--timeout <seconds>` sets the backend and whole-batch deadline (default 10s). Exit codes are 0 for ok/truncated, 1 for backend/parse error, 2 for invalid arguments/input, and 124 for timeout.
 - Opt in to `rtk <cmd>` only for noisy human review. Run tests, builds, and exit-code-sensitive commands directly.
